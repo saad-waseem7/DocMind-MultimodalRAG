@@ -154,19 +154,56 @@ test('over-long messages are not sent', async () => {
   assert.match(app.alerts[0], /4000/);
 });
 
-test('a successful upload clears context, including an in-flight answer', async () => {
-  const slow = deferred();
-  const app = await load((path, _options, count) => {
-    if (path === '/api/upload') return reply({ message: 'Processed <b>a.pdf</b>' });
-    return count === 1 ? slow.promise : reply({ answer: 'new' });
-  });
+test('a successful upload clears context for later questions', async () => {
+  const app = await load((path) => (
+    path === '/api/upload' ? reply({ message: 'Processed <b>a.pdf</b>' }) : reply({ answer: 'ok' })
+  ));
   await app.send('about the old file');
   await app.upload();
-  slow.resolve(reply({ answer: 'old answer' }));
-  await tick();
   await app.send('about the new file');
   assert.deepEqual(app.body(2).history, []);
   assert.equal(app.$('#success-text').textContent, 'Processed <b>a.pdf</b>');
+});
+
+for (const outcome of ['answer', 'error']) {
+  test(`a stale ${outcome} is discarded after the document is replaced`, async () => {
+    const slow = deferred();
+    const app = await load((path, _options, count) => {
+      if (path === '/api/upload') return reply({ message: 'Processed a.pdf' });
+      return count === 1 ? slow.promise : reply({ answer: 'new answer' });
+    });
+    // The first request is in flight while history is still empty.
+    await app.send('about the old file');
+    await app.upload();
+    slow.resolve(outcome === 'answer'
+      ? reply({ answer: 'old answer', sources: [9] })
+      : reply({ error: 'old failure' }, 502));
+    await tick();
+
+    const text = app.$('#chat-box').textContent;
+    assert.doesNotMatch(text, /old answer|old failure|Error/);
+    assert.equal(app.window.document.querySelectorAll('.loading, .sources').length, 0);
+    assert.match(text, /Earlier context was cleared/);
+    assert.equal(app.$('#send-btn').disabled, false);
+
+    await app.send('about the new file');
+    assert.deepEqual(app.body(2).history, []);
+    assert.match(app.$('#chat-box').textContent, /new answer/);
+    await app.send('follow up');
+    assert.deepEqual(app.body(3).history.map((m) => m.content), ['about the new file', 'new answer']);
+  });
+}
+
+test('a failed upload keeps the conversation and its in-flight answer', async () => {
+  const slow = deferred();
+  const app = await load((path) => (
+    path === '/api/upload' ? reply({ error: 'bad' }, 415) : slow.promise
+  ));
+  await app.send('question');
+  await app.upload();
+  slow.resolve(reply({ answer: 'still valid' }));
+  await tick();
+  assert.match(app.$('#chat-box').textContent, /still valid/);
 });
 
 test('upload status belongs to its own mode and failures are reported', async () => {

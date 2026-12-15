@@ -225,17 +225,18 @@ async function sendMessage() {
             }),
         });
         loading.message.remove();
+        // The document was replaced while this request ran, so neither the answer nor
+        // its history entry belongs to the new document.
+        if (generation !== state.generation) return;
         addMessage(mode, data.answer, { sources: data.sources });
-        // An answer about a replaced document must not become context for the new one.
-        if (generation === state.generation) {
-            state.history.push(
-                { role: 'user', content: text },
-                { role: 'assistant', content: clip(data.answer) },
-            );
-            state.history.splice(0, state.history.length - MAX_HISTORY_MESSAGES);
-        }
+        state.history.push(
+            { role: 'user', content: text },
+            { role: 'assistant', content: clip(data.answer) },
+        );
+        state.history.splice(0, state.history.length - MAX_HISTORY_MESSAGES);
     } catch (error) {
         loading.message.remove();
+        if (generation !== state.generation) return; // A stale error is not news either.
         addMessage(mode, `❌ Error: ${describeError(error)}`);
     } finally {
         state.pending = false;
@@ -268,9 +269,12 @@ async function uploadFile(file) {
     try {
         const data = await api('/api/upload', { method: 'POST', body: form });
         state.successMsg = data.message;
+        // Always start a new generation, even with no history yet: a request that is
+        // still in flight was asked about the previous document.
+        const hadContext = state.history.length > 0 || state.pending;
         state.generation += 1;
-        if (state.history.length) {
-            state.history = [];
+        state.history = [];
+        if (hadContext) {
             addMessage(mode, '_New document loaded. Earlier context was cleared._');
         }
     } catch (error) {
