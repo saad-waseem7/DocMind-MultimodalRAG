@@ -88,8 +88,17 @@ def save_upload(source: BinaryIO, directory: Path, limit: int) -> Path:
         path = Path(target.name)
         try:
             chunk = source.read(_CHUNK)
+            if chunk.startswith(b"version https://git-lfs.github.com/spec/v1"):
+                raise AppError(
+                    415,
+                    "This file is a Git LFS placeholder. In the repository, run "
+                    "git lfs pull, then select the downloaded PDF again.",
+                )
             if not chunk.lstrip().startswith(b"%PDF-"):
-                raise AppError(415, "The file is not a PDF.")
+                raise AppError(
+                    415,
+                    "This file has no PDF header. Check the download or export it as PDF.",
+                )
             size = 0
             while chunk:
                 size += len(chunk)

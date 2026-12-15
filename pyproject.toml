@@ -30,5 +30,10 @@ disallow_untyped_calls = false
 [tool.pytest.ini_options]
 pythonpath = ["backend"]
 testpaths = ["tests"]
-addopts = "-m 'not real_embeddings and not local_ocr and not browser'"
-markers = ["real_embeddings: downloads the real model; run explicitly", "local_ocr: requires English Tesseract data", "browser: Chrome and Node on a disposable server"]
+addopts = "-m 'not real_embeddings and not local_ocr and not browser and not sample_pdfs'"
+markers = [
+    "real_embeddings: downloads the real model; run explicitly",
+    "local_ocr: requires English Tesseract data",
+    "browser: Chrome and Node on a disposable server",
+    "sample_pdfs: requires downloaded Git LFS sample PDFs",
+]

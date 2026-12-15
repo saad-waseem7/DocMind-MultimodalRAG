@@ -32,6 +32,26 @@ Open <http://127.0.0.1:8000>. Use one worker. The first text upload downloads th
 
 MiniLM (all-MiniLM-L6-v2) runs through Chroma’s CPU ONNX Runtime provider. No PyTorch, CUDA, NVIDIA packages or Hugging Face credentials are required. Chroma verifies the initial model archive and caches it under `~/.cache/chroma/onnx_models/`.
 
+## Download the sample PDFs
+
+Git stores the three sample PDFs in Git LFS. If a file is only about 130 bytes,
+it contains a pointer. To download the actual samples on Ubuntu, run the following
+from the repository root before selecting a file in the browser.
+
+```sh
+sudo apt install git-lfs  # only if git lfs version is unavailable
+git lfs install --local
+git lfs pull
+git lfs ls-files
+```
+
+A `*` next to a file means its contents are available. A `-` means the file is
+still a pointer. Ordinary PDFs from your computer do not require Git LFS.
+
+After downloading the samples, run `pytest -q -m sample_pdfs` to test all three
+uploads in temporary storage. This uses the real PDF parser, fake embeddings
+and one simulated Gemini transcription for the comic.
+
 ## Working with PDFs
 
 - Choose a PDF or drop it onto the library. Pick a workspace and confirm any replacement. Check the processed page count in **Manage**. Failed indexing leaves the previous file active. The sample PDFs in this repository require Git LFS to materialize.
