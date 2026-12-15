@@ -47,7 +47,8 @@ Data lives in `backend/data/`. Documents indexed by earlier versions (`backend/c
 are not read or deleted: **upload them again**, then remove that folder yourself.
 
 Chroma 1.5 does not delete a removed collection's index directory, so DocMind removes
-unreferenced ones itself. Process memory still grew by roughly 10 MB per re-upload of a
+unreferenced ones itself. On Windows, files that Chroma still has open cannot be removed
+immediately; they are removed by a later sweep (next upload or restart). Process memory still grew by roughly 10 MB per re-upload of a
 4,000-chunk test document; restarting releases it.
 
 ## Setup
