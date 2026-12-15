@@ -1,0 +1,34 @@
+[tool.ruff]
+target-version = "py311"
+line-length = 92
+src = ["backend"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "S", "SIM", "RUF"]
+# S311: retry jitter is not security sensitive. SIM905: split() keeps the word list readable.
+ignore = ["S311", "SIM905"]
+
+[tool.ruff.lint.per-file-ignores]
+# Fixed argv, no shell: the only subprocess is our own PDF worker.
+"backend/pdf_extract.py" = ["S603"]
+"tests/*" = ["S"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+mypy_path = "backend"
+files = ["backend"]
+
+[[tool.mypy.overrides]]
+module = ["pymupdf", "langchain_huggingface"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "pdf_worker"
+disallow_untyped_calls = false
+
+[tool.pytest.ini_options]
+pythonpath = ["backend"]
+testpaths = ["tests"]
+addopts = "-m 'not real_embeddings'"
+markers = ["real_embeddings: downloads the real model; run explicitly"]

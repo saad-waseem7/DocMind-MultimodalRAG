@@ -12,15 +12,19 @@
     <link
         href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,300;14..32,400;14..32,500;14..32,600;14..32,700;14..32,800&display=swap"
         rel="stylesheet" />
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" />
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@6.4.0/css/all.min.css"
+        integrity="sha384-iw3OoTErCYJJB9mCa8LNS2hbsQ7M3C0EpIsO/H5+EGAkPGc6rk+V8i04oW/K5xq0" crossorigin="anonymous" />
     <!-- Highlight.js for code styling -->
-    <link rel="stylesheet"
-        href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/styles/atom-one-dark.min.css" />
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/highlight.min.js">
-    </script>
-    <!-- Marked.js for Markdown parsing -->
-    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js">
-    </script>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.11.1/styles/atom-one-dark.min.css"
+        integrity="sha384-oaMLBGEzBOJx3UHwac0cVndtX5fxGQIfnAeFZ35RTgqPcYlbprH9o9PUV/F8Le07" crossorigin="anonymous" />
+    <script defer src="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.11.1/highlight.min.js"
+        integrity="sha384-RH2xi4eIQ/gjtbs9fUXM68sLSi99C7ZWBRX1vDrVv6GQXRibxXLbwO2NGZB74MbU" crossorigin="anonymous"></script>
+    <!-- Marked.js for Markdown parsing, DOMPurify for sanitising its output -->
+    <script defer src="https://cdn.jsdelivr.net/npm/marked@18.4.1/lib/marked.umd.js"
+        integrity="sha384-SJ+I3dJg+sJEce9OVHQmvC9rdBsK1s2PWpTgyRszuNqNkiAqsN0HivO/4vjD7EE9" crossorigin="anonymous"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/dompurify@3.5.1/dist/purify.min.js"
+        integrity="sha384-0wW2WsM7JTc/TTsxe+kNSzU+dvZH64ADzDeTAofsegjyZ0zHFqR13c2PNlRYidAV" crossorigin="anonymous"></script>
+    <script defer src="app.js"></script>
 </head>
 
 <body>
@@ -61,15 +65,15 @@
                         <i class="fa-regular fa-compass"></i>
                         <span>Assistant Mode</span>
                     </div>
-                    <div class="mode-btn active" data-mode="coding" onclick="setMode('coding')">
+                    <div class="mode-btn active" data-mode="coding">
                         <i class="fa-solid fa-code"></i>
                         <span>Coding Textbook</span>
                     </div>
-                    <div class="mode-btn" data-mode="novel" onclick="setMode('novel')">
+                    <div class="mode-btn" data-mode="novel">
                         <i class="fa-solid fa-book-open"></i>
                         <span>Novel</span>
                     </div>
-                    <div class="mode-btn" data-mode="manga" onclick="setMode('manga')">
+                    <div class="mode-btn" data-mode="manga">
                         <i class="fa-solid fa-images"></i>
                         <span>Manga / Comic</span>
                     </div>
@@ -83,10 +87,7 @@
                     </div>
                     <p class="upload-desc">Upload a PDF to build your document memory.</p>
 
-                    <div class="file-upload-wrapper" id="drop-zone"
-                        ondragover="event.preventDefault(); this.classList.add('dragover')"
-                        ondragleave="event.preventDefault(); this.classList.remove('dragover')"
-                        ondrop="handleDrop(event)">
+                    <div class="file-upload-wrapper" id="drop-zone">
                         <input type="file" id="pdf-upload" accept=".pdf" hidden />
                         <label for="pdf-upload" class="upload-btn">
                             <i class="fa-solid fa-cloud-arrow-up"></i>
@@ -115,7 +116,7 @@
                     <ul>
                         <li><span class="step">1</span> Upload a PDF book or document.</li>
                         <li><span class="step">2</span> The system splits &amp; embeds the text.</li>
-                        <li><span class="step">3</span> Ask questions — get cited answers instantly.</li>
+                        <li><span class="step">3</span> Ask questions and check the cited pages.</li>
                     </ul>
                 </div>
 
@@ -147,7 +148,7 @@
                 <div class="message system-msg">
                     <div class="avatar"><i class="fa-solid fa-robot"></i></div>
                     <div class="msg-bubble">
-                        <p>Welcome! Upload a PDF on the left, then ask me anything about it.</p>
+                        <p>Welcome! Please upload a PDF document on the left, and then ask me anything about it.</p>
                     </div>
                 </div>
             </div>
@@ -155,7 +156,7 @@
             <!-- Input Area -->
             <div class="input-area">
                 <div class="input-wrapper">
-                    <textarea id="chat-input" placeholder="Ask a question about the document…" rows="1"></textarea>
+                    <textarea id="chat-input" placeholder="Ask a question about the document…" rows="1" maxlength="4000"></textarea>
                     <button id="send-btn" class="send-btn" aria-label="Send message">
                         <i class="fa-solid fa-paper-plane"></i>
                     </button>
@@ -169,7 +170,6 @@
 
     </div>
 
-    <script src="app.js"></script>
 </body>
 
 </html>
