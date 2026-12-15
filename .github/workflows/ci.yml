@@ -22,14 +22,9 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: |
-            backend/requirements.txt
-            requirements-dev.txt
-      - name: Install CPU-only torch
-        if: runner.os == 'Linux'
-        run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+          cache-dependency-path: requirements.txt
       - run: python -m pip install --upgrade pip setuptools
-      - run: pip install -r requirements-dev.txt
+      - run: pip install -r requirements.txt
       - run: ruff check .
       - run: ruff format --check .
       - run: mypy

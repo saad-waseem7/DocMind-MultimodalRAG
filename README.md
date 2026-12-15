@@ -56,10 +56,10 @@ immediately; they are removed by a later sweep (next upload or restart). Process
 Tested with Python 3.13.
 
 ```bash
-cd backend
-python -m venv .venv
+python3.13 -m venv .venv
 . .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+cd backend
 cp .env.example .env          # then set GEMINI_API_KEY
 python main.py
 ```
@@ -169,15 +169,18 @@ Time limits are checked between steps, so one slow step can overrun them.
   contains crashes and hangs; it is not a security sandbox.
 - **Privacy.** Retrieved text, page images and questions are sent to Google's Gemini API.
   Extracted text is stored unencrypted in the data directory.
-- **Dependencies.** Some advisories have no fixed release. They are listed, with reasons,
-  in [`scripts/audit.sh`](scripts/audit.sh). Direct dependencies are pinned, plus `filelock` (a transitive one with many advisories). The audit cannot check the CPU `torch` wheel; keep it current by hand.
+-   **Dependencies.** Python runtime and project test tools are pinned in the root
+  [`requirements.txt`](requirements.txt). It selects the CPU-only PyTorch wheel, so GPU/CUDA
+  packages are not installed. Some advisories have no fixed release; they are listed, with
+  reasons, in [`scripts/audit.sh`](scripts/audit.sh). The audit cannot check the CPU `torch`
+  wheel; keep it current by hand.
 
 ## Tests
 
 From the repository root:
 
 ```bash
-pip install -r requirements-dev.txt
+python -m pip install -r requirements.txt
 ruff check . && ruff format --check . && mypy
 pytest                        # fake Gemini and embeddings, no credentials
 pytest -m real_embeddings     # downloads the real embedding model
