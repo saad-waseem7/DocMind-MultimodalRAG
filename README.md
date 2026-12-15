@@ -169,7 +169,7 @@ Time limits are checked between steps, so one slow step can overrun them.
   contains crashes and hangs; it is not a security sandbox.
 - **Privacy.** Retrieved text, page images and questions are sent to Google's Gemini API.
   Extracted text is stored unencrypted in the data directory.
--   **Dependencies.** Python runtime and project test tools are pinned in the root
+- **Dependencies.** Python runtime and project test tools are pinned in the root
   [`requirements.txt`](requirements.txt). It selects the CPU-only PyTorch wheel, so GPU/CUDA
   packages are not installed. Some advisories have no fixed release; they are listed, with
   reasons, in [`scripts/audit.sh`](scripts/audit.sh). The audit cannot check the CPU `torch`
