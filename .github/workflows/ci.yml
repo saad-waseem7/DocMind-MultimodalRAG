@@ -28,7 +28,7 @@ jobs:
       - name: Install CPU-only torch
         if: runner.os == 'Linux'
         run: pip install torch --index-url https://download.pytorch.org/whl/cpu
-      - run: pip install --upgrade pip setuptools
+      - run: python -m pip install --upgrade pip setuptools
       - run: pip install -r requirements-dev.txt
       - run: ruff check .
       - run: ruff format --check .

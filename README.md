@@ -169,7 +169,7 @@ Time limits are checked between steps, so one slow step can overrun them.
 - **Privacy.** Retrieved text, page images and questions are sent to Google's Gemini API.
   Extracted text is stored unencrypted in the data directory.
 - **Dependencies.** Some advisories have no fixed release. They are listed, with reasons,
-  in [`scripts/audit.sh`](scripts/audit.sh). Only direct dependencies are pinned.
+  in [`scripts/audit.sh`](scripts/audit.sh). Direct dependencies are pinned, plus `filelock` (a transitive one with many advisories). The audit cannot check the CPU `torch` wheel; keep it current by hand.
 
 ## Tests
 
