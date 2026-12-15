@@ -63,3 +63,8 @@ chroma_db/
 backend/temp/
 temp/
 *_pages.json
+# Node test tooling
+node_modules/
+
+# Runtime data
+backend/data/

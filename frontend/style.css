@@ -860,3 +860,28 @@ body {
     scrollbar-width: thin;
     scrollbar-color: var(--border-subtle) transparent;
 }
+/* One log per mode; `contents` keeps the chat box layout unchanged. */
+.mode-log {
+    display: contents;
+}
+
+.msg-bubble .plain-text {
+    white-space: pre-wrap;
+}
+
+.msg-bubble .sources {
+    margin-top: 8px;
+    font-size: 0.75rem;
+    color: var(--text-muted);
+}
+
+.loader.loader-sm {
+    width: 15px;
+    height: 15px;
+    border-width: 2px;
+}
+
+.send-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}

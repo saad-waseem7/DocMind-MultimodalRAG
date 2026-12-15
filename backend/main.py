@@ -1,102 +1,206 @@
-from fastapi import FastAPI, UploadFile, File, Form
-from fastapi.middleware.cors import CORSMiddleware
+"""FastAPI application: request validation, uploads and static files."""
+
+from __future__ import annotations
+
+import logging
+import mimetypes
+import tempfile
+import unicodedata
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated, BinaryIO, Literal
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
-import shutil
-import os
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from starlette.exceptions import HTTPException
 
-# Import the RAG engine functions that the interns will implement
-from rag_engine import process_and_store_document, query_rag_system
+from config import BACKEND_DIR, Settings
+from errors import AppError
+from llm import ChatModel, LLMClient, build_model
+from rag_engine import Embeddings, LazyEmbeddings, RagService
+from security import SecurityMiddleware
+from store import BookType, DocumentStore
 
-app = FastAPI(title="Zenvyrolabs Task 3 API")
-
-# Enable CORS so the frontend can hit the API
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-@app.middleware("http")
-async def prevent_frontend_cache(request, call_next):
-    response = await call_next(request)
-    if request.url.path in ("/", "/index.html") or request.url.path.endswith(".html"):
-        response.headers["Cache-Control"] = (
-            "no-store, no-cache, must-revalidate, max-age=0"
-        )
-        response.headers["Pragma"] = "no-cache"
-        response.headers["Expires"] = "0"
-    return response
-
-
-TEMP_DIR = "./temp"
-os.makedirs(TEMP_DIR, exist_ok=True)
+FRONTEND_DIR = BACKEND_DIR.parent / "frontend"
+MAX_MESSAGE_CHARS = 4_000
+MAX_HISTORY_MESSAGES = 20
+MAX_HISTORY_CONTENT_CHARS = 20_000
+_CHUNK = 1024 * 1024
+# Windows can map these wrongly in the registry, and with nosniff the UI would not run.
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("image/svg+xml", ".svg")
 
 
 class ChatMessage(BaseModel):
-    role: str
-    content: str
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    role: Literal["user", "assistant"]
+    content: str = Field(max_length=MAX_HISTORY_CONTENT_CHARS)
 
 
 class ChatRequest(BaseModel):
-    message: str
-    book_type: str = "coding"
-    history: list[ChatMessage] = []
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    message: Annotated[
+        str,
+        StringConstraints(
+            strip_whitespace=True, min_length=1, max_length=MAX_MESSAGE_CHARS
+        ),
+    ]
+    book_type: BookType = "coding"
+    history: list[ChatMessage] = Field(
+        default_factory=list, max_length=MAX_HISTORY_MESSAGES
+    )
 
 
-@app.post("/api/upload")
-async def upload_document(
-    file: UploadFile = File(...), book_type: str = Form("coding")
-):
-    """
-    Endpoint for uploading a PDF/Image. It saves the file to disk and passes the path
-    to the RAG engine for processing.
-    """
-    try:
-        # Save uploaded file to temp directory
-        temp_dir = "./temp"
-        os.makedirs(temp_dir, exist_ok=True)
-        file_path = os.path.join(temp_dir, file.filename)
+def display_name(raw: str | None) -> str:
+    """For display only. Client filenames are never used as filesystem paths."""
+    name = (raw or "").replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(c for c in name if not unicodedata.category(c).startswith("C"))
+    name = name.strip()
+    if not name.lower().endswith(".pdf"):
+        raise AppError(415, "Only .pdf files are supported.")
+    return name if len(name) <= 120 else name[:116] + ".pdf"
 
-        with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
 
-        # Process the document for RAG, passing the mode!
-        process_and_store_document(file_path, book_type)
+def save_upload(source: BinaryIO, directory: Path, limit: int) -> Path:
+    """Stream to a server-named file, enforcing the size and the PDF signature."""
+    with tempfile.NamedTemporaryFile(dir=directory, suffix=".pdf", delete=False) as target:
+        path = Path(target.name)
+        try:
+            chunk = source.read(_CHUNK)
+            if b"%PDF-" not in chunk[:1024]:
+                raise AppError(415, "The file is not a PDF.")
+            size = 0
+            while chunk:
+                size += len(chunk)
+                if size > limit:
+                    raise AppError(413, "The file is too large.")
+                target.write(chunk)
+                chunk = source.read(_CHUNK)
+        except BaseException:
+            target.close()
+            path.unlink(missing_ok=True)
+            raise
+    return path
 
+
+def create_app(
+    settings: Settings,
+    *,
+    embeddings: Embeddings | None = None,
+    model: ChatModel | None = None,
+) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        store = DocumentStore(settings.data_dir)
+        llm = LLMClient(model or build_model(settings), settings)
+        app.state.service = RagService(settings, store, llm, embeddings or LazyEmbeddings())
+        if not llm.available:
+            logging.getLogger("docmind").warning("GEMINI_API_KEY is not set")
+        try:
+            yield
+        finally:
+            store.close()
+
+    app = FastAPI(
+        title="DocMind API",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    app.add_middleware(SecurityMiddleware, settings=settings)
+
+    def service(request: Request) -> RagService:
+        value: RagService = request.app.state.service
+        return value
+
+    @app.exception_handler(AppError)
+    async def app_error(_: Request, exc: AppError) -> JSONResponse:
+        return JSONResponse({"error": exc.message}, status_code=exc.status_code)
+
+    @app.exception_handler(HTTPException)
+    async def http_error(_: Request, exc: HTTPException) -> JSONResponse:
+        return JSONResponse({"error": str(exc.detail)}, status_code=exc.status_code)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(_: Request, exc: RequestValidationError) -> JSONResponse:
+        problems = "; ".join(
+            f"{'.'.join(str(p) for p in e['loc'])[:80]}: {e['msg'][:120]}"
+            for e in exc.errors()[:5]
+        )
+        return JSONResponse({"error": f"Invalid request. {problems}"}, status_code=422)
+
+    @app.get("/api/health")
+    async def health(request: Request) -> dict[str, object]:
+        return {"status": "ok", "llm_configured": service(request).llm.available}
+
+    # Plain `def` endpoints run in a worker thread, so slow work never blocks the loop.
+    @app.get("/api/documents")
+    def documents(request: Request) -> dict[str, object]:
         return {
-            "message": f"Successfully processed {file.filename} as a {book_type} document!"
+            mode: {"filename": info.filename, "page_count": info.page_count}
+            if info
+            else None
+            for mode, info in service(request).store.describe().items()
         }
-    except Exception as e:
-        return {"error": str(e)}
+
+    @app.post("/api/upload")
+    def upload(
+        request: Request,
+        file: Annotated[UploadFile, File()],
+        book_type: Annotated[BookType, Form()] = "coding",
+    ) -> dict[str, object]:
+        rag = service(request)
+        name = display_name(file.filename)
+        path = save_upload(file.file, rag.store.temp_dir, settings.max_upload_bytes)
+        try:
+            result = rag.ingest(book_type, path, name)
+        finally:
+            path.unlink(missing_ok=True)
+        return {
+            "message": result.message,
+            "warnings": result.warnings,
+            "document_id": result.info.document_id,
+        }
+
+    @app.post("/api/chat")
+    def chat(request: Request, body: ChatRequest) -> dict[str, object]:
+        history = [(m.role, m.content) for m in body.history]
+        answer = service(request).answer(body.book_type, body.message, history)
+        return {
+            "answer": answer.text,
+            "sources": answer.sources,
+            "document_id": answer.document_id,
+        }
+
+    if FRONTEND_DIR.is_dir():
+        app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")
+    return app
 
 
-@app.post("/api/chat")
-async def chat_endpoint(request: ChatRequest):
-    """
-    Endpoint for handling user questions.
-    """
-    try:
-        # Pass the book_type and full conversation history into the RAG engine
-        history = [m.model_dump() for m in request.history]
-        answer = query_rag_system(request.message, request.book_type, history)
-        return {"answer": answer}
-    except Exception as e:
-        return {"error": f"Failed to query system: {str(e)}"}
+load_dotenv(BACKEND_DIR / ".env")
+settings = Settings.from_env()
+app = create_app(settings)
 
 
-# Serve the static frontend files
-# This allows the API to serve index.html directly from the root URL "/"
-frontend_path = os.path.join(os.path.dirname(__file__), "..", "frontend")
-if os.path.exists(frontend_path):
-    app.mount("/", StaticFiles(directory=frontend_path, html=True), name="frontend")
-
-if __name__ == "__main__":
+def run() -> None:
     import uvicorn
 
-    # Cloud providers inject a dynamic PORT environment variable. We use 8000 as a fallback.
-    port = int(os.environ.get("PORT", 8000))
-    uvicorn.run("main:app", host="0.0.0.0", port=port)
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+    settings.validate_exposure()
+    # proxy_headers=False: X-Forwarded-For must not influence the loopback check.
+    uvicorn.run(app, host=settings.host, port=settings.port, proxy_headers=False)
+
+
+if __name__ == "__main__":
+    run()
