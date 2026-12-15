@@ -1,117 +1,190 @@
 # DocMind
 
-A retrieval‑augmented generation assistant that answers questions about coding textbooks, novels, or manga/comics – with precise page and line lookups, whole‑book summaries, conversation memory, and dialogue extraction from image‑only manga PDFs.
+A retrieval-augmented assistant for coding textbooks, novels and manga/comics: page and
+line lookups, whole-book summaries, follow-up questions, and dialogue transcription for
+image-only manga PDFs.
 
-Built with a FastAPI backend, vanilla JS/HTML frontend, ChromaDB for vector storage, local HuggingFace embeddings, and Gemini (via `langchain-google-genai`) for generation and vision OCR.
+FastAPI backend, plain JavaScript frontend, embedded ChromaDB, local HuggingFace
+embeddings (`all-MiniLM-L6-v2`) and Gemini for generation and manga OCR.
 
----
+DocMind is a **single-user, single-process** application. By default it only listens on
+`127.0.0.1`.
 
-## What it does
-
-The starter version of this project could do basic semantic search over a PDF, but broke down on four things:
-
-- **Exact locations.** Asking "what does page 34 say?" would fail because page numbers only lived in chunk metadata, not in the text the embedding model actually saw.
-- **Whole‑book questions.** "Summarize the entire book" only ever pulled back a fixed 30 chunks – nowhere near enough to cover a real book.
-- **Memory.** Every message was sent in isolation, so a follow‑up like "what did I just ask?" had nothing to go on.
-- **Manga/comics.** These are effectively pages of images. The PDF text layer is empty, so there was nothing to embed at all.
-
-This version fixes all four.
-
-> **Note:** Still under active development. Core functionality works and is tested against real documents, but some edge cases (dense multi‑column layouts, unusual manga art styles, very large books) are still being ironed out.
-
-### Precise page and line lookups
-
-Every page’s text gets a `[Source: PDF Viewer Page N]` marker injected before it’s chunked and embedded, so semantic search can actually surface page mentions. On top of that, a full raw‑text index is kept per page outside the vector store. When a question matches a `page X` (optionally `line Y`) pattern, the answer comes straight from that exact page/line rather than depending on the vector search finding the right chunk – this is deliberately deterministic, not just "more likely to work."
-
-### Whole‑book summaries without a giant `k`
-
-Questions that look global ("summarize the book," "what's the best problem in it," etc.) are detected and routed differently: the whole stored book is pulled from Chroma, split into bounded batches, summarized batch by batch, and then combined into one final answer. This avoids ever having to stuff an entire book into a single prompt, and comes with rate‑limit backoff and delays between calls so it doesn’t blow through a free‑tier quota on a big document.
-
-### Conversation memory
-
-The frontend keeps a running history per assistant mode (coding / novel / manga stay separate, so switching tabs doesn’t mix contexts) and sends it with every request. The backend threads that history into the prompt so follow‑up questions actually have something to refer back to.
-
-### Manga/comic dialogue extraction
-
-Manga PDFs are page‑images, so there’s no text to extract with a normal PDF loader. Each page is rasterized and sent to Gemini’s vision model with a prompt asking it to transcribe only the dialogue/narration in reading order. This runs sequentially with a short delay between pages and a page cap, both configurable, so a large volume doesn’t hammer the API in one upload.
-
-Each of the three modes (coding / novel / manga) also gets its own Chroma collection, so uploading a second book never mixes into the first.
-
----
-
-## Project structure
+## Architecture
 
 ```text
 backend/
-  main.py            FastAPI app, request/response models, static file serving
-  rag_engine.py      Ingestion, chunking, retrieval, prompting, OCR — all the actual logic
-  requirements.txt
-  .env               Your Gemini key (not committed)
-frontend/
-  index.html
-  app.js             Chat UI logic, mode switching, per-mode history
-  style.css
+  main.py         API, request validation, uploads
+  security.py     Host, token, origin and body-size checks; response headers
+  config.py       Settings from environment variables
+  store.py        Document lifecycle (Chroma collections and page files)
+  rag_engine.py   Ingestion, retrieval, summaries
+  pdf_worker.py   PDF parsing in an isolated subprocess
+  pdf_extract.py  Parent side of the worker
+  llm.py          Gemini calls: timeouts, retries, safe errors
+  prompts.py      Prompt construction for untrusted content
+  locate.py       Deterministic page and line lookups
+  summarize.py    Bounded batching for whole-book questions
+frontend/         Static UI served by the backend
+tests/            Python tests and frontend (jsdom) tests
 ```
 
----
+### Document lifecycle
+
+Each mode (coding, novel, manga) holds **one active document**. A new upload replaces it.
+
+1. The upload is streamed to a server-named temporary file and validated.
+2. Text is extracted (or OCR'd), then written to a new Chroma collection and page file
+   under a random document ID.
+3. One atomic file rename (`data/active/<mode>.json`) switches both to the new ID.
+4. The old document is deleted after in-flight questions using it have finished.
+
+If any step before the switch fails, the previous document stays active. A second upload
+to a mode that is still processing gets HTTP 409. Leftovers from a crash are removed at
+the next start.
+
+Data lives in `backend/data/`. Documents indexed by earlier versions (`backend/chroma_db/`)
+are not read or deleted: **upload them again**, then remove that folder yourself.
+
+Chroma 1.5 does not delete a removed collection's index directory, so DocMind removes
+unreferenced ones itself. Process memory still grew by roughly 10 MB per re-upload of a
+4,000-chunk test document; restarting releases it.
 
 ## Setup
 
-1. Create and activate a virtual environment inside `backend/`, then:
+Tested with Python 3.13.
 
-   ```bash
-   pip install -r requirements.txt
-   ```
+```bash
+cd backend
+python -m venv .venv
+. .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env          # then set GEMINI_API_KEY
+python main.py
+```
 
-2. Create `backend/.env`:
+Open <http://localhost:8000>. The embedding model is downloaded on the first upload.
+The page loads its libraries from jsDelivr and fonts from Google Fonts, so the browser
+needs internet access.
 
-   ```env
-   GEMINI_API_KEY=your_key_here
-   ```
+Without a Gemini key, text PDFs can still be uploaded and pure page or line lookups work.
+Manga uploads and other questions return HTTP 503, except that "explain page N" still
+returns the quote with a note that no explanation is available.
 
-   That’s the only required value. Everything else below has a sensible default.
+## Capabilities and limitations
 
-3. Run it:
+**Page and line lookups.** "What does page 34 line 5 say?" returns the stored text
+directly, without calling a model. Requests that ask for more than a quote ("explain page
+3 line 4") show the exact quote first, then a model explanation.
 
-   ```bash
-   python main.py
-   ```
+- "Page" means the PDF viewer page, not the number printed on the page.
+- "Line" means a line of the PDF **text layer**, counted after trimming blank space at the
+  start of the page. It can differ from what you see, especially with multiple columns,
+  tables, headers or footnotes.
+- A "page N" mention counts as a lookup only if the request is just a quote, names a line,
+  starts with the page, or follows a word such as "on", "from" or "explain". Otherwise it
+  is an ordinary question ("how do I return a page 404?"). This is a heuristic.
+- Phrasings such as "pages 3-5" or "the third page" are not recognised as lookups.
 
-4. Open `http://localhost:8000`.
+**Ordinary questions** use the 12 most similar chunks. The page numbers shown under an
+answer are the pages that were retrieved, not proof that the model used each of them.
 
----
+**Whole-book questions** are detected by wording ("summarize the entire book", "overall
+theme"). Other phrasings are treated as ordinary questions. The text is split into at most
+25 sections of up to 100,000 characters, so books up to about 2.5 million characters are
+read in full. Beyond that, evenly spaced sections are used and the answer says so. Failed
+sections are listed. The request fails if half or more fail, if Gemini rejects the key or
+model, or after three consecutive rate-limit, timeout or server failures.
 
-## Configuration
+**Manga** pages are rendered and transcribed one at a time, up to 60 pages per upload
+(a warning says when pages were skipped). OCR quality depends on the model and artwork.
+The artwork itself is not indexed. The upload fails, keeping the old volume, if more than
+20% of pages fail, if Gemini rejects the key or model, or after three consecutive
+rate-limit, timeout or server failures.
 
-All optional, set in `backend/.env` if you want to change them:
+**Not supported:** OCR of scanned coding books or novels (only manga mode does OCR),
+non-PDF files, encrypted PDFs, several documents per mode, multiple user accounts.
 
-| Variable | Default | What it controls |
+The embedding model is English-oriented; retrieval in other languages has not been tested.
+
+## Limits
+
+| Limit | Default | Variable |
 |---|---:|---|
-| `GEMINI_MODEL` | `gemini-3.5-flash` | Which Gemini model handles generation and vision |
-| `LOCAL_RETRIEVER_K` | `12` | Chunks pulled for a normal (non-global) question |
-| `MAX_HISTORY_TURNS` | `6` | How many past messages get included in the prompt |
-| `GLOBAL_BATCH_CHAR_SIZE` | `12000` | Size of each batch when summarizing a whole book |
-| `MAX_GLOBAL_BATCHES` | `25` | Hard cap on batches for a global question |
-| `GLOBAL_BATCH_DELAY_SECONDS` | `1.0` | Delay between batch calls, for rate limiting |
-| `MAX_MANGA_PAGES` | `60` | Max pages OCR'd per manga upload |
-| `MANGA_PAGE_DELAY_SECONDS` | `1.5` | Delay between manga page OCR calls |
+| Upload size | 150 MB | `MAX_UPLOAD_MB` |
+| PDF pages | 2000 | `MAX_PDF_PAGES` |
+| Extracted characters | 5,000,000 | `MAX_DOCUMENT_CHARS` |
+| PDF parse time | 120 s | `PDF_TIMEOUT_SECONDS` |
+| Manga pages | 60 | `MAX_MANGA_PAGES` |
+| Manga upload time | 900 s | `MANGA_TIMEOUT_SECONDS` |
+| Summary time | 600 s | `SUMMARY_TIMEOUT_SECONDS` |
+| Question length | 4,000 characters | fixed |
+| History | 20 messages of 20,000 characters | fixed |
+| History used in prompts | 6 messages | `MAX_HISTORY_TURNS` |
+| JSON request size | 2 MB | fixed |
 
----
+Time limits are checked between steps, so one slow step can overrun them.
 
-## Usage
+## Other configuration
 
-Pick a mode (Coding Textbook / Novel / Manga), upload the matching PDF, and start asking questions. A few things worth trying:
+| Variable | Default |
+|---|---|
+| `GEMINI_API_KEY` or `GOOGLE_API_KEY` | none |
+| `GEMINI_MODEL` | `gemini-3.6-flash` |
+| `LLM_TIMEOUT_SECONDS` (10 to 600) | 90 |
+| `LLM_MAX_ATTEMPTS` | 4 |
+| `LLM_MAX_CONCURRENCY` | 4 |
+| `LOCAL_RETRIEVER_K` | 12 |
+| `GLOBAL_BATCH_CHAR_SIZE` (minimum section size) | 12000 |
+| `MAX_GLOBAL_BATCHES` | 25 |
+| `GLOBAL_BATCH_DELAY_SECONDS` | 1.0 |
+| `MANGA_PAGE_DELAY_SECONDS` | 1.5 |
+| `DATA_DIR` | `data` (relative to `backend/`) |
+| `HOST`, `PORT` | `127.0.0.1`, `8000` |
+| `APP_AUTH_TOKEN`, `ALLOWED_HOSTS`, `ALLOWED_ORIGINS` | none |
 
-- A specific location: *"what does page 45 say?"* or *"what does page 34 line 5 say?"*
-- Something that needs the whole book: *"summarize the entire book"*
-- A follow-up that depends on earlier context: ask something, then *"what did I just ask you?"*
-- For manga: upload the PDF under Manga mode, then ask about a character's dialogue.
+`gemini-3.5-flash`, the previous default, is deprecated and Google routes it to
+`gemini-3.6-flash`. Check the
+[deprecation page](https://ai.google.dev/gemini-api/docs/deprecations) before changing it.
 
----
+## Security
 
-## Known limitations
+- **Local by default.** `python main.py` refuses a non-loopback `HOST` without
+  `APP_AUTH_TOKEN`. If you start `uvicorn` yourself, API requests from non-loopback
+  clients are rejected unless a token is set. Always use `--no-proxy-headers` there.
+- **Network deployment** needs all of: `APP_AUTH_TOKEN` (24+ random characters),
+  `ALLOWED_HOSTS=your.domain`, and a TLS reverse proxy that preserves the `Host` header.
+  Without TLS the token travels in clear text. Add rate limiting at the proxy; DocMind
+  has none per client.
+- **The token is one shared secret, not user accounts.** Everyone holding it sees and can
+  replace the same documents. Run separate instances to isolate users.
+- **CORS is not authentication.** The app sends no CORS headers and rejects cross-origin
+  writes, which protects a browser user, not the API.
+- **Prompt injection** from PDFs is mitigated (document text is delimited with random tags
+  and kept out of system instructions; the model has no tools) but cannot be ruled out.
+  Treat answers about untrusted files with caution. Images are never rendered in answers;
+  links are, so check where they point.
+- **PDF parsing** runs in a subprocess with a timeout (and a memory limit on Linux). This
+  contains crashes and hangs; it is not a security sandbox.
+- **Privacy.** Retrieved text, page images and questions are sent to Google's Gemini API.
+  Extracted text is stored unencrypted in the data directory.
+- **Dependencies.** Some advisories have no fixed release. They are listed, with reasons,
+  in [`scripts/audit.sh`](scripts/audit.sh). Only direct dependencies are pinned.
 
-- Line‑level precision depends on how PyMuPDF's text layer breaks lines, which doesn't always match the visual layout 1:1 for justified or multi‑column text – it's solid on straightforward prose, less so on dense technical layouts.
-- Manga OCR quality is only as good as Gemini's vision model on the specific art/font style of the volume – worth spot‑checking against your actual comic before relying on it.
-- Global summaries are based on however many batches fit under `MAX_GLOBAL_BATCHES`; for very large books the answer will note if it only covered part of the text.
-- Free‑tier Gemini rate limits can still be hit on large documents even with the batching and backoff in place – if that happens, slow things down via the env vars above.
+## Tests
+
+From the repository root:
+
+```bash
+pip install -r requirements-dev.txt
+ruff check . && ruff format --check . && mypy
+pytest                        # fake Gemini and embeddings, no credentials
+pytest -m real_embeddings     # downloads the real embedding model
+sh scripts/audit.sh
+
+npm ci && npm run lint && npm test
+python scripts/check_sri.py   # needs access to cdn.jsdelivr.net
+```
+
+No test calls the Gemini API. Answer quality, retrieval quality and manga OCR accuracy
+have not been measured.

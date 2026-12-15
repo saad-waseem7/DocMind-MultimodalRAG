@@ -1,278 +1,329 @@
+'use strict';
+
+const API_BASE = window.location.origin;
+// These limits mirror backend/main.py.
+const MAX_MESSAGE_CHARS = 4000;
+const MAX_HISTORY_MESSAGES = 20;
+const MAX_HISTORY_CONTENT_CHARS = 20000;
+const TOKEN_KEY = 'docmind-token';
+
 const fileInput = document.getElementById('pdf-upload');
+const dropZone = document.getElementById('drop-zone');
 const uploadStatus = document.getElementById('upload-status');
 const uploadSuccess = document.getElementById('upload-success');
 const successText = document.getElementById('success-text');
-
 const chatInput = document.getElementById('chat-input');
 const sendBtn = document.getElementById('send-btn');
 const chatBox = document.getElementById('chat-box');
 
-// Base API URL - assumes FastAPI is running on the same host:port
-// If the backend runs on port 8000 while frontend is opened locally, this needs adjustment.
-// But since FastAPI serves this frontend statically, they share the origin.
-const API_BASE = window.location.origin;
-
-// Track the current book mode
+// Each mode owns its DOM log, so a late response is appended to the mode that asked
+// for it, never to whichever tab happens to be open.
+const welcome = chatBox.querySelector('.message');
+const modes = Object.fromEntries(['coding', 'novel', 'manga'].map((name) => {
+    const log = document.createElement('div');
+    log.className = 'mode-log';
+    log.dataset.mode = name;
+    log.appendChild(welcome.cloneNode(true));
+    return [name, {
+        log, history: [], successMsg: '', uploading: false, pending: false, generation: 0,
+    }];
+}));
 let currentMode = 'coding';
+chatBox.replaceChildren(modes[currentMode].log);
 
-const defaultWelcome = `
-    <div class="message system-msg">
-        <div class="avatar"><i class="fa-solid fa-robot"></i></div>
-        <div class="msg-bubble">
-            <p>Welcome! Please upload a PDF document on the left, and then ask me anything about it.</p>
-        </div>
-    </div>
-`;
-
-const modeStates = {
-    coding: { chatHtml: defaultWelcome, successMsg: '', history: [] },
-    novel: { chatHtml: defaultWelcome, successMsg: '', history: [] },
-    manga: { chatHtml: defaultWelcome, successMsg: '', history: [] }
-};
-
-// Function to switch modes
-window.setMode = function (mode) {
-    // 1. Save current state before switching
-    modeStates[currentMode].chatHtml = chatBox.innerHTML;
-    modeStates[currentMode].successMsg = uploadSuccess.classList.contains('hidden') ? '' : successText.innerText;
-
-    // 2. Switch mode visually
-    currentMode = mode;
-    document.querySelectorAll('.mode-btn').forEach(btn => btn.classList.remove('active'));
-    document.querySelector(`.mode-btn[data-mode="${mode}"]`).classList.add('active');
-
-    // 3. Restore state for the new mode
-    chatBox.innerHTML = modeStates[currentMode].chatHtml;
-
-    if (modeStates[currentMode].successMsg) {
-        successText.innerText = modeStates[currentMode].successMsg;
-        uploadSuccess.classList.remove('hidden');
-    } else {
-        uploadSuccess.classList.add('hidden');
-    }
-
-    chatBox.scrollTop = chatBox.scrollHeight;
-};
-
-fileInput.addEventListener('change', async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-
-    // Show loading state
-    uploadStatus.classList.remove('hidden');
-    uploadSuccess.classList.add('hidden');
-
-    const formData = new FormData();
-    formData.append('file', file);
-    formData.append('book_type', currentMode);
-
-    try {
-        const response = await fetch(`${API_BASE}/api/upload`, {
-            method: 'POST',
-            body: formData
-        });
-
-        const data = await response.json();
-
-        uploadStatus.classList.add('hidden');
-        if (data.error) {
-            alert(data.error);
-        } else {
-            successText.innerText = data.message || `Successfully embedded as a ${currentMode} document!`;
-            uploadSuccess.classList.remove('hidden');
-        }
-    } catch (error) {
-        uploadStatus.classList.add('hidden');
-        alert("Failed to connect to the server. Is the backend running?");
-    }
-});
-
-window.handleDrop = function (event) {
-    event.preventDefault();
-    const dropZone = document.getElementById('drop-zone');
-    dropZone.classList.remove('dragover');
-
-    const files = event.dataTransfer.files;
-    if (files.length > 0) {
-        const file = files[0];
-        // Validate it's a PDF
-        if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
-            alert('Please drop a PDF file.');
-            return;
-        }
-        // Assign the dropped file to the hidden input
-        const fileInput = document.getElementById('pdf-upload');
-        const dataTransfer = new DataTransfer();
-        dataTransfer.items.add(file);
-        fileInput.files = dataTransfer.files;
-        // Trigger the change event – this reuses your existing upload logic
-        fileInput.dispatchEvent(new Event('change'));
-    }
-};
-
-// Configure Marked.js to use Highlight.js
-marked.setOptions({
-    highlight: function (code, lang) {
-        const language = hljs.getLanguage(lang) ? lang : 'plaintext';
-        return hljs.highlight(code, { language }).value;
-    }
-});
-
-// Custom renderer to add copy buttons to code blocks
-const renderer = new marked.Renderer();
-renderer.code = function (code_or_token, language, escaped) {
-    // Handle Marked v13+ (token object) vs older versions (positional args)
-    let code = typeof code_or_token === 'string' ? code_or_token : code_or_token.text;
-    let lang = typeof code_or_token === 'string' ? language : code_or_token.lang;
-
-    let validLanguage = 'plaintext';
-    let highlightedCode = escapeHTML(code);
-
-    try {
-        if (lang && hljs.getLanguage(lang)) {
-            validLanguage = lang;
-            highlightedCode = hljs.highlight(code, { language: validLanguage }).value;
-        } else {
-            highlightedCode = hljs.highlightAuto(code).value;
-        }
-    } catch (e) {
-        // Fallback if highlight.js crashes
-        highlightedCode = escapeHTML(code);
-    }
-
-    // Create a safe ID for the copy button
-    const codeId = 'code-' + Math.random().toString(36).substr(2, 9);
-
-    // We store the raw code in a hidden div to easily copy it
-    return `
-        <div class="code-container">
-            <div class="code-header">
-                <span class="lang-label">${validLanguage}</span>
-                <button class="copy-btn" onclick="copyCode('${codeId}')">
-                    <i class="fa-regular fa-copy"></i> Copy
-                </button>
-            </div>
-            <div id="${codeId}-raw" class="hidden">${escapeHTML(code)}</div>
-            <pre><code class="hljs language-${validLanguage}">${highlightedCode}</code></pre>
-        </div>
-    `;
-};
-marked.use({ renderer });
-
-function escapeHTML(str) {
-    return str.replace(/[&<>'"]/g,
-        tag => ({
-            '&': '&amp;',
-            '<': '&lt;',
-            '>': '&gt;',
-            "'": '&#39;',
-            '"': '&quot;'
-        }[tag] || tag)
-    );
+function renderControls() {
+    const state = modes[currentMode];
+    uploadStatus.classList.toggle('hidden', !state.uploading);
+    uploadSuccess.classList.toggle('hidden', state.uploading || !state.successMsg);
+    successText.textContent = state.successMsg;
+    sendBtn.disabled = state.pending || state.uploading;
 }
 
-// Global copy function for the inline buttons
-window.copyCode = function (codeId) {
-    const rawCode = document.getElementById(codeId + '-raw').innerText;
-    navigator.clipboard.writeText(rawCode).then(() => {
-        // Find the button and show success
-        const btn = document.querySelector(`[onclick="copyCode('${codeId}')"]`);
-        const originalText = btn.innerHTML;
-        btn.innerHTML = '<i class="fa-solid fa-check"></i> Copied!';
-        setTimeout(() => { btn.innerHTML = originalText; }, 2000);
+function setMode(mode) {
+    if (!Object.hasOwn(modes, mode)) return;
+    currentMode = mode;
+    document.querySelectorAll('.mode-btn').forEach((button) => {
+        button.classList.toggle('active', button.dataset.mode === mode);
     });
+    chatBox.replaceChildren(modes[mode].log);
+    renderControls();
+    chatBox.scrollTop = chatBox.scrollHeight;
+}
+
+// ----- API -----------------------------------------------------------------
+function storedToken() {
+    try {
+        return window.sessionStorage.getItem(TOKEN_KEY) || '';
+    } catch {
+        return '';
+    }
+}
+
+let memoryToken = storedToken();
+
+async function api(path, options = {}, mayPrompt = true) {
+    const headers = { ...options.headers };
+    if (memoryToken) headers.Authorization = `Bearer ${memoryToken}`;
+    const response = await fetch(`${API_BASE}${path}`, { ...options, headers });
+
+    if (response.status === 401 && mayPrompt) {
+        const entered = window.prompt('This server requires an access token:');
+        if (entered) {
+            memoryToken = entered.trim();
+            try {
+                window.sessionStorage.setItem(TOKEN_KEY, memoryToken);
+            } catch {
+                // Storage can be unavailable; the token then lasts until reload.
+            }
+            return api(path, options, false);
+        }
+    }
+
+    let data;
+    try {
+        data = await response.json();
+    } catch {
+        data = {};
+    }
+    if (!response.ok || data.error) {
+        throw new Error(data.error || `The server returned HTTP ${response.status}.`);
+    }
+    return data;
+}
+
+function describeError(error) {
+    // fetch() rejects with TypeError when the server cannot be reached.
+    return error instanceof TypeError
+        ? 'Failed to connect to the server. Is the backend running?'
+        : error.message;
+}
+
+// ----- Rendering -----------------------------------------------------------
+const SANITIZE_OPTIONS = {
+    USE_PROFILES: { html: true },
+    // No images or other auto-loading content: a hostile document could otherwise make
+    // the model emit a URL that leaks data as soon as it is rendered.
+    FORBID_TAGS: [
+        'img', 'picture', 'source', 'video', 'audio', 'track', 'style', 'form', 'input',
+        'button', 'textarea', 'select', 'dialog', 'iframe', 'map', 'area',
+    ],
+    FORBID_ATTR: ['style', 'id', 'name', 'background', 'poster'],
+    RETURN_DOM_FRAGMENT: true,
 };
 
-function addMessage(text, isUser = false) {
-    const msgDiv = document.createElement('div');
-    msgDiv.className = `message ${isUser ? 'user-msg' : 'system-msg'}`;
+function renderMarkdown(text) {
+    const fragment = DOMPurify.sanitize(marked.parse(String(text)), SANITIZE_OPTIONS);
 
-    const icon = isUser ? 'fa-user' : 'fa-robot';
+    fragment.querySelectorAll('[class]').forEach((element) => {
+        const language = element.tagName === 'CODE'
+            && /(?:^|\s)(language-[\w+-]+)/.exec(element.className);
+        if (language) element.className = language[1];
+        else element.removeAttribute('class');
+    });
+    fragment.querySelectorAll('a[href]').forEach((link) => {
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+    });
+    fragment.querySelectorAll('pre > code').forEach(decorateCodeBlock);
+    return fragment;
+}
 
-    // Parse markdown if it's the system, else escape user input slightly
-    let htmlContent = isUser ? escapeHTML(text).replace(/\n/g, '<br>') : marked.parse(text);
+function element(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+}
 
-    msgDiv.innerHTML = `
-        <div class="avatar"><i class="fa-solid ${icon}"></i></div>
-        <div class="msg-bubble">
-            ${htmlContent}
-        </div>
-    `;
+function decorateCodeBlock(code) {
+    const requested = code.className.replace('language-', '');
+    const raw = code.textContent;
+    let label = 'plaintext';
+    if (requested && window.hljs.getLanguage(requested)) {
+        label = requested;
+        code.innerHTML = window.hljs.highlight(raw, { language: requested }).value;
+    }
+    code.classList.add('hljs');
 
-    chatBox.appendChild(msgDiv);
-    chatBox.scrollTop = chatBox.scrollHeight;
+    const container = element('div', 'code-container');
+    const header = element('div', 'code-header');
+    const button = element('button', 'copy-btn', 'Copy');
+    button.type = 'button';
+    button.addEventListener('click', async () => {
+        try {
+            await navigator.clipboard.writeText(raw);
+            button.textContent = 'Copied!';
+        } catch {
+            button.textContent = 'Copy failed';
+        }
+        setTimeout(() => { button.textContent = 'Copy'; }, 2000);
+    });
+    header.append(element('span', 'lang-label', label), button);
+
+    const pre = code.parentElement;
+    pre.replaceWith(container);
+    container.append(header, pre);
+}
+
+function messageShell(isUser) {
+    const message = element('div', `message ${isUser ? 'user-msg' : 'system-msg'}`);
+    const avatar = element('div', 'avatar');
+    avatar.appendChild(element('i', `fa-solid ${isUser ? 'fa-user' : 'fa-robot'}`));
+    const bubble = element('div', 'msg-bubble');
+    message.append(avatar, bubble);
+    return { message, bubble };
+}
+
+function append(mode, node) {
+    modes[mode].log.appendChild(node);
+    if (mode === currentMode) chatBox.scrollTop = chatBox.scrollHeight;
+}
+
+function addMessage(mode, text, { isUser = false, sources = [] } = {}) {
+    const { message, bubble } = messageShell(isUser);
+    if (isUser) bubble.appendChild(element('div', 'plain-text', text));
+    else bubble.appendChild(renderMarkdown(text));
+    if (sources.length) {
+        const label = `Source pages (PDF viewer): ${sources.join(', ')}`;
+        bubble.appendChild(element('div', 'sources', label));
+    }
+    append(mode, message);
+}
+
+// ----- Chat ----------------------------------------------------------------
+function clip(text) {
+    // Cut by code points so that a surrogate pair is never split.
+    return Array.from(text).slice(0, MAX_HISTORY_CONTENT_CHARS).join('');
 }
 
 async function sendMessage() {
+    const mode = currentMode;
+    const state = modes[mode];
     const text = chatInput.value.trim();
-    if (!text) return;
+    if (!text || state.pending || state.uploading) return;
+    if (Array.from(text).length > MAX_MESSAGE_CHARS) {
+        window.alert(`Messages are limited to ${MAX_MESSAGE_CHARS} characters.`);
+        return;
+    }
 
-    // Add user message to UI
-    addMessage(text, true);
+    addMessage(mode, text, { isUser: true });
     chatInput.value = '';
+    const loading = messageShell(false);
+    loading.message.classList.add('loading');
+    loading.bubble.appendChild(element('div', 'loader loader-sm'));
+    append(mode, loading.message);
 
-    // Show loading indicator
-    const loadingId = "loading-" + Date.now();
-    const loadingDiv = document.createElement('div');
-    loadingDiv.className = 'message system-msg';
-    loadingDiv.id = loadingId;
-    loadingDiv.innerHTML = `
-        <div class="avatar"><i class="fa-solid fa-robot"></i></div>
-        <div class="msg-bubble">
-            <div class="loader" style="width: 15px; height: 15px; border-width: 2px;"></div>
-        </div>
-    `;
-    chatBox.appendChild(loadingDiv);
-    chatBox.scrollTop = chatBox.scrollHeight;
-
-    // Each mode keeps its own history so switching tabs doesn't bleed context
-    // between the coding textbook, novel, and manga conversations.
-    const history = modeStates[currentMode].history;
-
-    // Removes the loading spinner if it's still there. Guarded with optional
-    // chaining because if the user switches modes (which replaces chatBox's
-    // innerHTML from saved state) while a request is in flight, the original
-    // loading element is gone -- that's expected, not an error, and must
-    // never block rendering the actual answer below.
-    const clearLoading = () => document.getElementById(loadingId)?.remove();
-
+    const generation = state.generation;
+    state.pending = true;
+    renderControls();
     try {
-        const response = await fetch(`${API_BASE}/api/chat`, {
+        const data = await api('/api/chat', {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({ message: text, book_type: currentMode, history: history })
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                message: text, book_type: mode, history: state.history,
+            }),
         });
-
-        const data = await response.json();
-        clearLoading();
-
-        if (data.error) {
-            addMessage("❌ Error: " + data.error);
-        } else {
-            addMessage(data.answer);
-            // Only commit to history once we have a real answer, so a failed
-            // request doesn't pollute future context with a broken turn.
-            history.push({ role: 'user', content: text });
-            history.push({ role: 'assistant', content: data.answer });
-            // Cap client-side history so the payload doesn't grow unbounded
-            // over a very long session (backend also trims server-side).
-            const MAX_STORED_TURNS = 20;
-            if (history.length > MAX_STORED_TURNS) {
-                history.splice(0, history.length - MAX_STORED_TURNS);
-            }
+        loading.message.remove();
+        addMessage(mode, data.answer, { sources: data.sources });
+        // An answer about a replaced document must not become context for the new one.
+        if (generation === state.generation) {
+            state.history.push(
+                { role: 'user', content: text },
+                { role: 'assistant', content: clip(data.answer) },
+            );
+            state.history.splice(0, state.history.length - MAX_HISTORY_MESSAGES);
         }
     } catch (error) {
-        clearLoading();
-        addMessage("❌ Failed to connect to the server. Make sure FastAPI is running. (" + error.message + ")");
+        loading.message.remove();
+        addMessage(mode, `❌ Error: ${describeError(error)}`);
+    } finally {
+        state.pending = false;
+        renderControls();
     }
 }
 
+// ----- Upload --------------------------------------------------------------
+async function uploadFile(file) {
+    const mode = currentMode;
+    const state = modes[mode];
+    if (!file.name.toLowerCase().endsWith('.pdf')) {
+        window.alert('Please choose a PDF file.');
+        return;
+    }
+    if (file.size === 0) {
+        window.alert('That file is empty.');
+        return;
+    }
+    if (state.uploading) {
+        window.alert('An upload for this mode is still processing.');
+        return;
+    }
+
+    const form = new FormData();
+    form.append('file', file);
+    form.append('book_type', mode);
+    state.uploading = true;
+    renderControls();
+    try {
+        const data = await api('/api/upload', { method: 'POST', body: form });
+        state.successMsg = data.message;
+        state.generation += 1;
+        if (state.history.length) {
+            state.history = [];
+            addMessage(mode, '_New document loaded. Earlier context was cleared._');
+        }
+    } catch (error) {
+        // The server keeps the previous document, so its status stays visible.
+        window.alert(`Upload failed (${mode}): ${describeError(error)}`);
+    } finally {
+        state.uploading = false;
+        renderControls();
+    }
+}
+
+// ----- Events --------------------------------------------------------------
+document.querySelectorAll('.mode-btn').forEach((button) => {
+    button.addEventListener('click', () => setMode(button.dataset.mode));
+});
+fileInput.addEventListener('change', () => {
+    const [file] = fileInput.files;
+    if (file) uploadFile(file);
+    fileInput.value = ''; // Allows choosing the same file again.
+});
+dropZone.addEventListener('dragover', (event) => {
+    event.preventDefault();
+    dropZone.classList.add('dragover');
+});
+dropZone.addEventListener('dragleave', (event) => {
+    event.preventDefault();
+    dropZone.classList.remove('dragover');
+});
+dropZone.addEventListener('drop', (event) => {
+    event.preventDefault();
+    dropZone.classList.remove('dragover');
+    const [file] = event.dataTransfer.files;
+    if (file) uploadFile(file);
+});
 sendBtn.addEventListener('click', sendMessage);
-chatInput.addEventListener('keypress', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
+chatInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
         sendMessage();
     }
 });
+
+async function loadDocuments() {
+    try {
+        const documents = await api('/api/documents');
+        for (const [mode, info] of Object.entries(documents)) {
+            if (info && Object.hasOwn(modes, mode) && !modes[mode].successMsg) {
+                modes[mode].successMsg = `Loaded: ${info.filename}`;
+            }
+        }
+        renderControls();
+    } catch {
+        // Not fatal: uploading and chatting report their own errors.
+    }
+}
+loadDocuments();
