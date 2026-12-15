@@ -28,6 +28,26 @@ def test_bad_uploads(client: TestClient, data: bytes, name: str, status: int) ->
     assert client.get("/api/documents").json()["coding"] is None
 
 
+def test_lfs_placeholder_explains_recovery_and_allows_retry(
+    client: TestClient, settings: Settings
+) -> None:
+    name = "DeepLearningBook.pdf"
+    placeholder = (
+        b"version https://git-lfs.github.com/spec/v1\n"
+        b"oid sha256:" + b"a" * 64 + b"\nsize 19284030\n"
+    )
+    assert upload(client, make_pdf("existing book")).status_code == 200
+    rejected = upload(client, placeholder, name=name)
+    assert rejected.status_code == 415
+    assert "git lfs pull" in rejected.json()["error"]
+    assert "existing book" in chat(client, "page 1").json()["answer"]
+    assert not list((settings.data_dir / "tmp").iterdir())
+
+    retry = upload(client, make_pdf("actual PDF"), name=name)
+    assert retry.status_code == 200
+    assert "actual PDF" in chat(client, "page 1").json()["answer"]
+
+
 @pytest.mark.parametrize(
     "name", ["../../escape.pdf", "/etc/cron.d/escape.pdf", "..\\..\\escape.pdf"]
 )

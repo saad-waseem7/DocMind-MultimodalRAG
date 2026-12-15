@@ -129,4 +129,6 @@ def upload(
 
 
 def chat(client: TestClient, message: str, mode: str = "coding", **extra: Any) -> Any:
+    if extra.get("history") and "document_id" not in extra:
+        extra["document_id"] = client.get("/api/documents").json()[mode]["document_id"]
     return client.post("/api/chat", json={"message": message, "book_type": mode, **extra})

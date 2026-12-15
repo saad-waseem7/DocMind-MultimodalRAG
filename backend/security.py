@@ -23,9 +23,9 @@ _LOOPBACK_CLIENTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
 CSP = "; ".join(
     [
         "default-src 'self'",
-        "script-src 'self' https://cdn.jsdelivr.net",
-        "style-src 'self' https://cdn.jsdelivr.net https://fonts.googleapis.com",
-        "font-src https://cdn.jsdelivr.net https://fonts.gstatic.com",
+        "script-src 'self'",
+        "style-src 'self'",
+        "font-src 'self'",
         "img-src 'self' data:",
         "connect-src 'self'",
         "object-src 'none'",
@@ -38,7 +38,10 @@ CSP = "; ".join(
 
 def _hostname(host_header: str) -> str:
     try:
-        return (urlsplit(f"//{host_header}").hostname or "").lower()
+        parsed = urlsplit(f"//{host_header}")
+        if parsed.netloc != host_header or parsed.username is not None or parsed.port == 0:
+            return ""
+        return (parsed.hostname or "").lower()
     except ValueError:
         return ""
 
@@ -50,7 +53,10 @@ class SecurityMiddleware:
 
     def _reject(self, scope: Scope, headers: Headers) -> tuple[int, str] | None:
         host = headers.get("host", "")
-        if _hostname(host) not in self.settings.allowed_hosts:
+        if (
+            len(headers.getlist("host")) != 1
+            or _hostname(host) not in self.settings.allowed_hosts
+        ):
             return 400, "Unrecognised Host header."
         path: str = scope["path"]
         if path.startswith("/api/") and path != "/api/health":
@@ -64,8 +70,10 @@ class SecurityMiddleware:
                 if not hmac.compare_digest(supplied, f"Bearer {token}".encode()):
                     return 401, "Authentication required."
         origin = headers.get("origin")
+        if len(headers.getlist("origin")) > 1:
+            return 400, "Invalid Origin header."
         if origin and scope["method"] not in ("GET", "HEAD", "OPTIONS"):
-            same = urlsplit(origin).netloc.lower() == host.lower()
+            same = origin.lower() == f"{scope['scheme']}://{host.lower()}"
             if not same and origin.lower() not in self.settings.allowed_origins:
                 return 403, "Cross-origin requests are not allowed."
         return None
@@ -101,7 +109,11 @@ class SecurityMiddleware:
         )
         rejection = self._reject(scope, headers)
         declared = headers.get("content-length", "")
-        if rejection is None and declared.isdigit() and int(declared) > limit:
+        if declared and (
+            len(declared) > 20 or not declared.isascii() or not declared.isdecimal()
+        ):
+            rejection = 400, "Invalid Content-Length header."
+        if rejection is None and declared and int(declared) > limit:
             rejection = 413, "The request is too large."
         if rejection:
             response = JSONResponse({"error": rejection[1]}, status_code=rejection[0])

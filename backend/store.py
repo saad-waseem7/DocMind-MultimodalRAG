@@ -19,6 +19,7 @@ import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager, suppress
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, Literal, get_args
 
@@ -42,6 +43,13 @@ class DocumentInfo:
     document_id: str
     filename: str
     page_count: int
+    processed_pages: int = 0
+    text_pages: int = 0
+    byte_count: int = 0
+    indexed_at: str = ""
+    warnings: tuple[str, ...] = ()
+    extraction: str = "text"
+    mode: BookType | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +85,11 @@ class ActiveDocument:
         except Exception as exc:
             log.error("vector query failed: %s", type(exc).__name__)
             raise AppError(503, _CORRUPT) from exc
+
+
+def _check_version(info: DocumentInfo | None, expected: str | None) -> None:
+    if expected is not None and (info.document_id if info else "empty") != expected:
+        raise AppError(409, "This document changed. Refresh the library and try again.")
 
 
 def _is_uuid(value: str) -> bool:
@@ -149,10 +162,21 @@ class DocumentStore:
     def _read_info(self, mode: BookType) -> DocumentInfo | None:
         try:
             data = json.loads(self._manifest(mode).read_text(encoding="utf-8"))
+            if data.get("mode", mode) != mode:
+                raise ValueError("workspace mismatch")
             return DocumentInfo(
+                mode=data.get("mode"),
                 document_id=uuid.UUID(hex=data["document_id"]).hex,
                 filename=str(data["filename"]),
                 page_count=int(data["page_count"]),
+                processed_pages=int(data.get("processed_pages", 0)),
+                text_pages=int(data.get("text_pages", 0)),
+                byte_count=int(data.get("byte_count", 0)),
+                indexed_at=str(data.get("indexed_at", "")),
+                warnings=tuple(data.get("warnings", ())),
+                extraction=str(
+                    data.get("extraction", "dialogue" if mode == "manga" else "text")
+                ),
             )
         except FileNotFoundError:
             return None
@@ -170,6 +194,14 @@ class DocumentStore:
                 result[mode] = None
         return result
 
+    def check_upload(self, mode: BookType, expected: str | None) -> None:
+        with self._lock:
+            try:
+                info = self._read_info(mode)
+            except AppError:
+                info = None  # A new upload can repair a damaged manifest.
+            _check_version(info, expected)
+
     def replace(
         self,
         mode: BookType,
@@ -178,19 +210,42 @@ class DocumentStore:
         pages: dict[int, str],
         chunks: Sequence[Chunk],
         embed: Embedder,
+        *,
+        expected: str | None = None,
+        byte_count: int = 0,
+        warnings: Sequence[str] = (),
+        extraction: str = "text",
+        progress: Callable[[int, int], None] | None = None,
     ) -> DocumentInfo:
         """Build the new document fully, then switch. Failures leave the old one."""
         if not chunks:
             raise AppError(422, "No extractable text was found in this document.")
-        info = DocumentInfo(uuid.uuid4().hex, filename, page_count)
+        info = DocumentInfo(
+            uuid.uuid4().hex,
+            filename,
+            page_count,
+            len(pages),
+            sum(bool(t.strip()) for t in pages.values()),
+            byte_count,
+            datetime.now(UTC).isoformat(),
+            tuple(warnings),
+            extraction,
+            mode,
+        )
         try:
             collection = self._client.create_collection(
                 name=_PREFIX + info.document_id,
                 embedding_function=None,
-                metadata={"hnsw:space": "cosine"},
+                metadata={
+                    "hnsw:space": "cosine",
+                    "mode": mode,
+                    "document_id": info.document_id,
+                },
             )
             for start in range(0, len(chunks), _BATCH):
                 batch = chunks[start : start + _BATCH]
+                if progress:
+                    progress(start, len(chunks))
                 texts = [c.text for c in batch]
                 collection.add(
                     ids=[str(start + i) for i in range(len(batch))],
@@ -200,13 +255,14 @@ class DocumentStore:
                 )
             _write_json(
                 self._docs / f"{info.document_id}.json",
-                {str(number): text for number, text in pages.items()},
+                {"document_id": info.document_id, "mode": mode, "pages": pages},
             )
             with self._lock:
                 try:
                     previous = self._read_info(mode)
                 except AppError:
                     previous = None  # A new upload repairs a damaged manifest.
+                _check_version(previous, expected)
                 _write_json(self._manifest(mode), asdict(info))
                 if previous:
                     self._retired.add(previous.document_id)
@@ -216,10 +272,20 @@ class DocumentStore:
             raise
         return info
 
+    def remove(self, mode: BookType, expected: str) -> None:
+        with self._lock:
+            _check_version(self._read_info(mode), expected)
+            self._manifest(mode).unlink()
+            self._retired.add(expected)
+            self._delete_if_unused(expected)
+
     @contextmanager
-    def lease(self, mode: BookType) -> Iterator[ActiveDocument | None]:
+    def lease(
+        self, mode: BookType, expected: str | None = None
+    ) -> Iterator[ActiveDocument | None]:
         with self._lock:
             info = self._read_info(mode)
+            _check_version(info, expected)
             if info:
                 self._leases[info.document_id] = self._leases.get(info.document_id, 0) + 1
         if info is None:
@@ -229,10 +295,22 @@ class DocumentStore:
             try:
                 path = self._docs / f"{info.document_id}.json"
                 raw = json.loads(path.read_text(encoding="utf-8"))
+                # Older page files are bare maps. New files and collections must
+                # agree with the active manifest before exposing any content.
+                if info.mode:
+                    if raw["document_id"] != info.document_id or raw["mode"] != mode:
+                        raise ValueError("page file mismatch")
+                    raw = raw["pages"]
                 pages = {int(number): str(text) for number, text in raw.items()}
                 collection = self._client.get_collection(
                     _PREFIX + info.document_id, embedding_function=None
                 )
+                if info.mode and (
+                    collection.metadata.get("mode") != mode
+                    or collection.metadata.get("document_id") != info.document_id
+                    or len(pages) != info.processed_pages
+                ):
+                    raise ValueError("index mismatch")
             except Exception as exc:
                 log.error("document for mode %s is damaged: %s", mode, type(exc).__name__)
                 raise AppError(503, _CORRUPT) from exc
@@ -279,7 +357,11 @@ class DocumentStore:
 
     def _collect_garbage(self) -> None:
         for leftover in self.temp_dir.iterdir():
-            if leftover.is_file():
+            if (
+                leftover.is_file()
+                and leftover.name.startswith("tmp")
+                and leftover.suffix == ".pdf"
+            ):
                 leftover.unlink(missing_ok=True)
         try:
             live = {
@@ -294,5 +376,6 @@ class DocumentStore:
             if item.name.startswith(_PREFIX)
         )
         for document_id in stored - live:
-            self._delete(document_id)
+            if len(document_id) == 32 and _is_uuid(document_id):
+                self._delete(document_id)
         self._sweep_index_directories()

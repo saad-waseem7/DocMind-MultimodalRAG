@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 import pdf_extract
@@ -20,6 +21,7 @@ from errors import AppError
 from llm import LLMClient, LLMError
 from locate import Location, fenced, parse_location
 from prompts import NOT_FOUND, Prompt
+from retrieval import select_chunks, validate_citations
 from store import (
     BOOK_TYPES,
     ActiveDocument,
@@ -59,27 +61,29 @@ class LazyEmbeddings:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._model: Embeddings | None = None
-
-    def _get(self) -> Embeddings:
-        with self._lock:
-            if self._model is None:
-                try:
-                    from langchain_huggingface import HuggingFaceEmbeddings
-
-                    self._model = HuggingFaceEmbeddings(
-                        model_name="sentence-transformers/all-MiniLM-L6-v2"
-                    )
-                except Exception as exc:
-                    log.error("embedding model failed to load: %s", type(exc).__name__)
-                    raise AppError(503, "The embedding model is unavailable.") from exc
-            return self._model
+        self._model: ONNXMiniLM_L6_V2 | None = None
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        return self._get().embed_documents(texts)
+        # Serialize batches across modes. Chroma downloads and verifies the MiniLM
+        # archive on first use. Never fall back to a different vector space.
+        with self._lock:
+            try:
+                if self._model is None:
+                    self._model = ONNXMiniLM_L6_V2(
+                        preferred_providers=["CPUExecutionProvider"]
+                    )
+                vectors = self._model([t.replace("\n", " ") for t in texts])
+                return [vector.tolist() for vector in vectors]
+            except Exception as exc:
+                log.error("embedding failed: %s", type(exc).__name__)
+                raise AppError(
+                    503,
+                    "The local embedding model is unavailable. Check the first-run "
+                    "download and free disk space, then retry.",
+                ) from exc
 
     def embed_query(self, text: str) -> list[float]:
-        return self._get().embed_query(text)
+        return self.embed_documents([text])[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +98,7 @@ class Answer:
     text: str
     document_id: str
     sources: list[int]
+    cited: tuple[int, ...] = ()
 
 
 def _outage_streak(error: AppError, streak: int) -> int:
@@ -111,7 +116,7 @@ def _outage_streak(error: AppError, streak: int) -> int:
 
 def split_pages(pages: dict[int, str]) -> list[Chunk]:
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=1000, chunk_overlap=200, separators=["\n\n", "\n", ".", " ", ""]
+        chunk_size=760, chunk_overlap=120, separators=["\n\n", "\n", ".", " ", ""]
     )
     # The marker is repeated on every chunk so that page mentions are searchable.
     return [
@@ -138,19 +143,33 @@ class RagService:
         self.embeddings = embeddings
         self._sleep = sleep
         self._clock = clock
+        self.progress = dict.fromkeys(BOOK_TYPES, "")
         self._ingest_locks = {mode: threading.Lock() for mode in BOOK_TYPES}
 
     # ----- ingestion ---------------------------------------------------------
-    def ingest(self, mode: BookType, path: Path, filename: str) -> IngestResult:
+    def ingest(
+        self, mode: BookType, path: Path, filename: str, expected: str | None = None
+    ) -> IngestResult:
         lock = self._ingest_locks[mode]
         if not lock.acquire(blocking=False):
             raise AppError(409, "Another upload for this mode is still processing.")
         try:
             warnings: list[str] = []
+            self.store.check_upload(mode, expected)
+            self.progress[mode] = "Reading PDF…"
+
+            def indexing(done: int, total: int) -> None:
+                self.progress[mode] = f"Indexing passages · {done:,} of {total:,} complete"
+
             if mode == "manga":
                 page_count, pages = self._ocr(path, warnings)
             else:
                 page_count, pages = pdf_extract.extract_pages(path, self.settings)
+                empty = sum(not text.strip() for text in pages.values())
+                if empty:
+                    warnings.append(f"{empty} of {page_count} pages have no readable text.")
+            if sum(map(len, pages.values())) > self.settings.max_document_chars:
+                raise AppError(413, "The PDF contains too much text.")
             info = self.store.replace(
                 mode,
                 filename,
@@ -158,10 +177,18 @@ class RagService:
                 pages,
                 split_pages(pages),
                 self.embeddings.embed_documents,
+                expected=expected,
+                progress=indexing,
+                byte_count=path.stat().st_size,
+                warnings=warnings,
+                extraction="dialogue"
+                if mode == "manga"
+                else ("text+ocr" if self.settings.tessdata else "text"),
             )
         finally:
+            self.progress[mode] = ""
             lock.release()
-        message = f"Successfully processed {filename} as a {mode} document!"
+        message = f"{filename} is ready."
         return IngestResult(info, " ".join([message, *warnings]), warnings)
 
     def _ocr(self, path: Path, warnings: list[str]) -> tuple[int, dict[int, str]]:
@@ -180,6 +207,7 @@ class RagService:
             f"guess illegible words. If there is no legible text, reply exactly {NO_TEXT}."
         )
         for number in range(1, limit + 1):
+            self.progress["manga"] = f"Reading dialogue · page {number} of {limit}"
             if self._clock() > deadline:
                 raise AppError(504, "Manga processing exceeded the time limit.")
             if number > 1:
@@ -220,10 +248,12 @@ class RagService:
         return page_count, pages
 
     # ----- questions ---------------------------------------------------------
-    def answer(self, mode: BookType, question: str, history: History) -> Answer:
+    def answer(
+        self, mode: BookType, question: str, history: History, expected: str | None = None
+    ) -> Answer:
         turns = self.settings.max_history_turns
-        recent = list(history)[-turns:] if turns else []
-        with self.store.lease(mode) as document:
+        recent = [(role, text[:2000]) for role, text in history[-turns:]] if turns else []
+        with self.store.lease(mode, expected) as document:
             if document is None:
                 raise AppError(409, "No document has been uploaded for this mode yet.")
             location = parse_location(question)
@@ -274,18 +304,27 @@ class RagService:
                         f"{fenced(lines[location.line - 1])}"
                     )
         reply = "\n\n".join(quotes)
+        if len(reply) > 100_000:
+            raise AppError(
+                413, "This quote is too long. Use the page reader or request a line."
+            )
         if found and not location.pure:
             prompt = Prompt(mode)
             content = prompt.user(
                 "Answer the question using only the page text below. The exact quote is "
                 "already shown to the user, so do not repeat it in full.",
                 question,
-                [(f"page-{n}", document.pages[n]) for n in found]
-                + [("exact-quote", reply)],
+                [(f"page-{n}", document.pages[n][:16000]) for n in found]
+                + ([("exact-quote", reply)] if location.line else []),
                 history,
             )
             try:
-                reply += "\n\n" + self.llm.generate(prompt.system, content)
+                explanation, _ = validate_citations(
+                    self.llm.generate(prompt.system, content), set(found)
+                )
+                reply += "\n\n" + explanation
+                if any(len(document.pages[n]) > 16000 for n in found):
+                    reply += "\n\n_Explanation used up to 16,000 characters per page._"
             except LLMError as exc:
                 reply += f"\n\n_Explanation unavailable: {exc.message}_"
         return Answer(reply, document.info.document_id, found)
@@ -298,22 +337,29 @@ class RagService:
         history: History,
     ) -> Answer:
         self.llm.require()
-        chunks = document.search(
-            self.embeddings.embed_query(question), self.settings.retriever_k
-        )
+        query = question
+        if re.search(
+            r"\b(it|they|that|those|this|he|she|them|more|again)\b", question, re.I
+        ):
+            previous = next((t for role, t in reversed(history) if role == "user"), "")
+            query = f"{question} {previous[:350]}".strip()
+        k = min(self.settings.retriever_k, 24)
+        semantic = document.search(self.embeddings.embed_query(query), k)
+        chunks = select_chunks(document.pages, semantic, query, k)
         prompt = Prompt(mode)
         content = prompt.user(
-            "Answer the question from the retrieved passages and the conversation "
-            f'history. If neither contains the answer, reply "{NOT_FOUND}"',
+            "Answer the question only from the retrieved passages. Use history only "
+            "to resolve references. "
+            f'If the passages lack the answer, reply "{NOT_FOUND}"',
             question,
             [("passage", chunk.text) for chunk in chunks],
             history,
         )
-        return Answer(
-            self.llm.generate(prompt.system, content),
-            document.info.document_id,
-            sorted({chunk.page for chunk in chunks}),
+        supplied = {chunk.page for chunk in chunks}
+        text, cited = validate_citations(
+            self.llm.generate(prompt.system, content), supplied
         )
+        return Answer(text, document.info.document_id, sorted(supplied), tuple(cited))
 
     def _answer_global(
         self,
@@ -326,7 +372,8 @@ class RagService:
         plan = plan_batches(document.pages, self.settings)
         if not plan.batches:
             raise AppError(503, "The stored document has no text. Upload it again.")
-        caveats: list[str] = []
+        caveats = list(document.info.warnings)
+        covered: set[int] = set()
         if plan.sampled:
             caveats.append(
                 f"The document is too large to read in full: {len(plan.batches)} evenly "
@@ -334,10 +381,12 @@ class RagService:
             )
         if len(plan.batches) == 1:
             notes = [plan.batches[0].text]
+            batch = plan.batches[0]
+            covered.update(range(batch.first_page, batch.last_page + 1))
         else:
-            notes = self._map(mode, plan.batches, question, caveats)
+            notes = self._map(mode, plan.batches, question, caveats, covered)
         if not notes:
-            return Answer(NOT_FOUND, document.info.document_id, [])
+            return Answer(" ".join([NOT_FOUND, *caveats]), document.info.document_id, [])
         prompt = Prompt(mode)
         content = prompt.user(
             "Write one well-organised answer from these notes, which cover the document "
@@ -346,10 +395,13 @@ class RagService:
             [("notes", note) for note in notes],
             history,
         )
-        reply = self.llm.generate(prompt.system, content)
+        reply, cited = validate_citations(
+            self.llm.generate(prompt.system, content),
+            {n for n in covered if document.pages.get(n)},
+        )
         if caveats:
             reply += "\n\n_Coverage note: " + " ".join(caveats) + "_"
-        return Answer(reply, document.info.document_id, [])
+        return Answer(reply, document.info.document_id, cited, tuple(cited))
 
     def _map(
         self,
@@ -357,6 +409,7 @@ class RagService:
         batches: list[Batch],
         question: str,
         caveats: list[str],
+        covered: set[int],
     ) -> list[str]:
         deadline = self._clock() + self.settings.summary_timeout_seconds
         per_note = _MAX_NOTES_CHARS // len(batches)
@@ -383,6 +436,11 @@ class RagService:
                 continue
             consecutive = 0
             if text != _NOTHING:
+                covered.update(range(batch.first_page, batch.last_page + 1))
+                if len(text) > per_note:
+                    caveats.append(
+                        f"Shortened notes on pp. {batch.first_page}-{batch.last_page}."
+                    )
                 notes.append(
                     f"Pages {batch.first_page}-{batch.last_page}:\n{text[:per_note]}"
                 )

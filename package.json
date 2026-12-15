@@ -3,16 +3,18 @@
   "private": true,
   "scripts": {
     "lint": "eslint frontend tests/frontend",
-    "test": "node --test tests/frontend/app.test.mjs"
+    "test": "node --test tests/frontend/app.test.mjs",
+    "postinstall": "node scripts/assets.mjs"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
-    "@fortawesome/fontawesome-free": "6.4.0",
+    "@fontsource-variable/manrope": "5.3.2",
     "@highlightjs/cdn-assets": "11.11.1",
     "dompurify": "3.5.1",
     "eslint": "10.17.0",
     "globals": "17.15.0",
     "jsdom": "31.3.0",
-    "marked": "18.4.1"
+    "marked": "18.4.1",
+    "playwright-core": "1.66.0"
   }
 }

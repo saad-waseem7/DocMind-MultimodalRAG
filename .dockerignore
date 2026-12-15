@@ -1,0 +1,14 @@
+**
+!frontend/*.html
+!frontend/*.svg
+!frontend/*.css
+!frontend/*.js
+!backend/*.py
+!requirements.txt
+!scripts/assets.mjs
+!package*.json
+**/vendor
+**/__pycache__
+**/data
+**/.env*
+**/*.pdf

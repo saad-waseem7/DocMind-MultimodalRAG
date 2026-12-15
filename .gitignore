@@ -68,3 +68,6 @@ node_modules/
 
 # Runtime data
 backend/data/
+.mypy_cache/
+.ruff_cache/
+frontend/vendor/

@@ -8,6 +8,7 @@ import tempfile
 import unicodedata
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, BinaryIO, Literal
 
@@ -23,6 +24,7 @@ from config import BACKEND_DIR, Settings
 from errors import AppError
 from llm import ChatModel, LLMClient, build_model
 from rag_engine import Embeddings, LazyEmbeddings, RagService
+from retrieval import matches
 from security import SecurityMiddleware
 from store import BookType, DocumentStore
 
@@ -35,6 +37,16 @@ _CHUNK = 1024 * 1024
 mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
 mimetypes.add_type("image/svg+xml", ".svg")
+
+
+DocumentID = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")]
+
+
+class SearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    term: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)
+    ]
 
 
 class ChatMessage(BaseModel):
@@ -54,6 +66,7 @@ class ChatRequest(BaseModel):
         ),
     ]
     book_type: BookType = "coding"
+    document_id: DocumentID | None = None
     history: list[ChatMessage] = Field(
         default_factory=list, max_length=MAX_HISTORY_MESSAGES
     )
@@ -75,8 +88,17 @@ def save_upload(source: BinaryIO, directory: Path, limit: int) -> Path:
         path = Path(target.name)
         try:
             chunk = source.read(_CHUNK)
-            if b"%PDF-" not in chunk[:1024]:
-                raise AppError(415, "The file is not a PDF.")
+            if chunk.startswith(b"version https://git-lfs.github.com/spec/v1"):
+                raise AppError(
+                    415,
+                    "This file is a Git LFS placeholder. In the repository, run "
+                    "git lfs pull, then select the downloaded PDF again.",
+                )
+            if not chunk.lstrip().startswith(b"%PDF-"):
+                raise AppError(
+                    415,
+                    "This file has no PDF header. Check the download or export it as PDF.",
+                )
             size = 0
             while chunk:
                 size += len(chunk)
@@ -132,9 +154,17 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def invalid(_: Request, exc: RequestValidationError) -> JSONResponse:
-        problems = "; ".join(
-            f"{'.'.join(str(p) for p in e['loc'])[:80]}: {e['msg'][:120]}"
-            for e in exc.errors()[:5]
+        errors = exc.errors()
+        field_name = errors[0].get("loc", ())[-1:] if errors else ()
+        hints = {
+            "document_id": "Check the document ID.",
+            "page": "Use a valid page number.",
+            "term": "Search for 1 to 120 characters.",
+            "message": "Enter a question of 1 to 4000 characters.",
+            "book_type": "Choose a supported workspace.",
+        }
+        problems = hints.get(
+            str(field_name[0]) if field_name else "", "Check the file and request fields."
         )
         return JSONResponse({"error": f"Invalid request. {problems}"}, status_code=422)
 
@@ -146,26 +176,69 @@ def create_app(
     @app.get("/api/documents")
     def documents(request: Request) -> dict[str, object]:
         return {
-            mode: {"filename": info.filename, "page_count": info.page_count}
-            if info
-            else None
+            mode: asdict(info) if info else None
             for mode, info in service(request).store.describe().items()
         }
+
+    @app.get("/api/progress/{mode}")
+    async def progress(request: Request, mode: BookType) -> dict[str, str]:
+        return {"stage": service(request).progress[mode]}
+
+    @app.get("/api/settings")
+    def capabilities(request: Request) -> dict[str, object]:
+        return {
+            "llm_configured": service(request).llm.available,
+            "local_ocr": bool(settings.tessdata),
+            "max_upload_bytes": settings.max_upload_bytes,
+            "max_manga_pages": settings.max_manga_pages,
+            "max_pdf_pages": settings.max_pdf_pages,
+        }
+
+    @app.get("/api/documents/{mode}/{document_id}/pages/{page}")
+    def read_page(
+        request: Request, mode: BookType, document_id: DocumentID, page: int
+    ) -> dict[str, object]:
+        with service(request).store.lease(mode, document_id) as doc:
+            if doc is None or not 1 <= page <= doc.info.page_count:
+                raise AppError(404, "Page does not exist.")
+            return {
+                "page": page,
+                "text": doc.pages.get(page),
+                "page_count": doc.info.page_count,
+            }
+
+    @app.post("/api/documents/{mode}/{document_id}/search")
+    def search(
+        request: Request, mode: BookType, document_id: DocumentID, body: SearchRequest
+    ) -> dict[str, object]:
+        with service(request).store.lease(mode, document_id) as doc:
+            if doc is None:
+                raise AppError(404, "Document does not exist.")
+            return {"matches": matches(doc.pages, body.term)}
+
+    @app.delete("/api/documents/{mode}/{document_id}")
+    def remove(
+        request: Request, mode: BookType, document_id: DocumentID
+    ) -> dict[str, bool]:
+        service(request).store.remove(mode, document_id)
+        return {"deleted": True}
 
     @app.post("/api/upload")
     def upload(
         request: Request,
         file: Annotated[UploadFile, File()],
         book_type: Annotated[BookType, Form()] = "coding",
+        expected: Annotated[str | None, Form(pattern="^(empty|[a-f0-9]{32})$")] = None,
     ) -> dict[str, object]:
         rag = service(request)
         name = display_name(file.filename)
         path = save_upload(file.file, rag.store.temp_dir, settings.max_upload_bytes)
         try:
-            result = rag.ingest(book_type, path, name)
+            result = rag.ingest(book_type, path, name, expected)
         finally:
             path.unlink(missing_ok=True)
         return {
+            "document": asdict(result.info),
             "message": result.message,
             "warnings": result.warnings,
             "document_id": result.info.document_id,
@@ -174,8 +247,13 @@ def create_app(
     @app.post("/api/chat")
     def chat(request: Request, body: ChatRequest) -> dict[str, object]:
         history = [(m.role, m.content) for m in body.history]
-        answer = service(request).answer(body.book_type, body.message, history)
+        if history and body.document_id is None:
+            raise AppError(409, "Conversation history requires a document ID.")
+        answer = service(request).answer(
+            body.book_type, body.message, history, body.document_id
+        )
         return {
+            **({"cited_pages": list(answer.cited)} if answer.cited else {}),
             "answer": answer.text,
             "sources": answer.sources,
             "document_id": answer.document_id,
