@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -38,6 +39,8 @@ def main(argv: list[str]) -> None:
     command, source, output = argv[0], argv[1], Path(argv[2])
     _limit_memory()
     with pymupdf.open(source, filetype="pdf") as document:
+        if not document.is_pdf:
+            _fail(output, "invalid")
         if document.needs_pass or document.is_encrypted:
             _fail(output, "encrypted")
         page_count = document.page_count
@@ -57,6 +60,10 @@ def main(argv: list[str]) -> None:
             total = 0
             for page in document:
                 raw = page.get_text().strip()
+                tessdata = os.getenv("TESSDATA_PREFIX")
+                if not raw and tessdata and page.get_images():
+                    ocr = page.get_textpage_ocr(full=True, dpi=150, tessdata=tessdata)
+                    raw = page.get_text(textpage=ocr).strip()
                 text = raw.encode("utf-8", "replace").decode("utf-8")
                 total += len(text)
                 if total > max_chars:

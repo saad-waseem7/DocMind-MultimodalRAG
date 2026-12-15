@@ -7,7 +7,7 @@ import { JSDOM, VirtualConsole } from 'jsdom';
 const root = new URL('../../', import.meta.url);
 const read = (path) => readFileSync(new URL(path, root), 'utf8');
 const html = read('frontend/index.html');
-// The same builds that index.html loads from the CDN.
+// The same local builds loaded in the browser.
 const scripts = [
   'node_modules/@highlightjs/cdn-assets/highlight.min.js',
   'node_modules/marked/lib/marked.umd.js',
@@ -19,7 +19,9 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 function deferred() {
   let resolve;
-  const promise = new Promise((done) => { resolve = done; });
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
   return { promise, resolve };
 }
 
@@ -34,15 +36,33 @@ async function load(handler = () => reply({})) {
     virtualConsole: new VirtualConsole(),
   });
   const { window } = dom;
+  // jsdom does not implement native modal dialog methods.
+  window.HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  window.HTMLDialogElement.prototype.close = function (value) {
+    this.open = false;
+    this.returnValue = value;
+    this.dispatchEvent(new window.Event('close'));
+  };
   const calls = [];
   const alerts = [];
-  window.alert = (message) => alerts.push(message);
+  new window.MutationObserver(() => {
+    const text = window.document.getElementById('notice').textContent;
+    if (text) alerts.push(text);
+  }).observe(window.document.getElementById('notice'), { childList: true });
+  const doc = (id) => ({ filename: id + '.pdf', document_id: id.repeat(32), page_count: 10 });
   window.prompt = () => null;
   window.fetch = async (url, options = {}) => {
     const path = new URL(url).pathname;
-    if (path === '/api/documents') return reply({ coding: null, novel: null, manga: null });
+    if (path === '/api/documents') return reply({ coding: doc('a'), novel: doc('b'), manga: doc('c') });
+    if (path === '/api/settings')
+      return reply({ llm_configured: true, max_upload_bytes: 1048576, max_pdf_pages: 100 });
     calls.push({ path, options });
-    return handler(path, options, calls.length);
+    const response = await handler(path, options, calls.length);
+    if (path === '/api/upload' && response.ok)
+      return reply({ ...(await response.json()), document: doc('d') });
+    return response;
   };
   scripts.forEach((source) => window.eval(source));
   await tick();
@@ -53,10 +73,12 @@ async function load(handler = () => reply({})) {
     await tick();
   };
   const switchTo = (mode) => $(`.mode-btn[data-mode="${mode}"]`).click();
+  switchTo('coding');
   const upload = async (name = 'a.pdf') => {
     const file = new window.File(['%PDF-'], name, { type: 'application/pdf' });
     Object.defineProperty($('#pdf-upload'), 'files', { configurable: true, value: [file] });
     $('#pdf-upload').dispatchEvent(new window.Event('change'));
+    if ($('#panel').open) $('#options .primary').click();
     await tick();
   };
   const body = (index) => JSON.parse(calls[index].options.body);
@@ -155,9 +177,9 @@ test('over-long messages are not sent', async () => {
 });
 
 test('a successful upload clears context for later questions', async () => {
-  const app = await load((path) => (
-    path === '/api/upload' ? reply({ message: 'Processed <b>a.pdf</b>' }) : reply({ answer: 'ok' })
-  ));
+  const app = await load((path) =>
+    path === '/api/upload' ? reply({ message: 'Processed <b>a.pdf</b>' }) : reply({ answer: 'ok' }),
+  );
   await app.send('about the old file');
   await app.upload();
   await app.send('about the new file');
@@ -175,9 +197,11 @@ for (const outcome of ['answer', 'error']) {
     // The first request is in flight while history is still empty.
     await app.send('about the old file');
     await app.upload();
-    slow.resolve(outcome === 'answer'
-      ? reply({ answer: 'old answer', sources: [9] })
-      : reply({ error: 'old failure' }, 502));
+    slow.resolve(
+      outcome === 'answer'
+        ? reply({ answer: 'old answer', sources: [9] })
+        : reply({ error: 'old failure' }, 502),
+    );
     await tick();
 
     const text = app.$('#chat-box').textContent;
@@ -190,15 +214,18 @@ for (const outcome of ['answer', 'error']) {
     assert.deepEqual(app.body(2).history, []);
     assert.match(app.$('#chat-box').textContent, /new answer/);
     await app.send('follow up');
-    assert.deepEqual(app.body(3).history.map((m) => m.content), ['about the new file', 'new answer']);
+    assert.deepEqual(
+      app.body(3).history.map((m) => m.content),
+      ['about the new file', 'new answer'],
+    );
   });
 }
 
 test('a failed upload keeps the conversation and its in-flight answer', async () => {
   const slow = deferred();
-  const app = await load((path) => (
-    path === '/api/upload' ? reply({ error: 'bad' }, 415) : slow.promise
-  ));
+  const app = await load((path) =>
+    path === '/api/upload' ? reply({ error: 'bad' }, 415) : slow.promise,
+  );
   await app.send('question');
   await app.upload();
   slow.resolve(reply({ answer: 'still valid' }));
@@ -223,27 +250,94 @@ test('upload status belongs to its own mode and failures are reported', async ()
 });
 
 test('a 401 prompts for a token and retries with it', async () => {
-  const app = await load((_path, options) => (
+  const app = await load((_path, options) =>
     options.headers.Authorization === 'Bearer sesame'
       ? reply({ answer: 'in' })
-      : reply({ error: 'Authentication required.' }, 401)
-  ));
-  app.window.prompt = () => 'sesame';
+      : reply({ error: 'Authentication required.' }, 401),
+  );
   await app.send('hello');
+  const token = app.$('#panel input');
+  assert.equal(token.type, 'password');
+  token.value = 'sesame';
+  app.$('#panel .primary').click();
+  await tick();
+  await tick();
   assert.equal(app.calls.length, 2);
   assert.match(app.$('#chat-box').textContent, /in/);
 });
 
-test('CDN assets are pinned and match the tested packages', () => {
-  const tags = [...html.matchAll(/(?:src|href)="(https:\/\/cdn[^"]+)"\s+integrity="sha384-([^"]+)"/g)];
+test('all five local assets match the pinned packages and integrity hashes', () => {
+  const assets = {
+    'manrope-latin-wght-normal.woff2': ['@fontsource-variable/manrope', 'files/'],
+    'atom-one-dark.min.css': ['@highlightjs/cdn-assets', 'styles/'],
+    'highlight.min.js': ['@highlightjs/cdn-assets', ''],
+    'marked.umd.js': ['marked', 'lib/'],
+    'purify.min.js': ['dompurify', 'dist/'],
+  };
+  const tags = [...html.matchAll(/(?:src|href)="\/vendor\/([^"]+)"\s+integrity="sha384-([^"]+)"/g)];
   assert.equal(tags.length, 5);
-  assert.equal([...html.matchAll(/"https:\/\/cdn[^"]+"/g)].length, 5);
-  for (const [, url, expected] of tags) {
-    const [, name, version, path] = /npm\/((?:@[^/]+\/)?[^@]+)@([\d.]+)\/(.+)$/.exec(url);
-    assert.equal(JSON.parse(read(`node_modules/${name}/package.json`)).version, version);
-    const actual = createHash('sha384')
-      .update(readFileSync(new URL(`node_modules/${name}/${path}`, root)))
-      .digest('base64');
-    assert.equal(actual, expected, url);
+  assert.equal([...html.matchAll(/"\/vendor\/[^"]+"/g)].length, 5);
+  assert.equal(new Set(tags.map((t) => t[1])).size, 5);
+  assert.doesNotMatch(html, /(?:src|href)="https?:/);
+  for (const [, file, expected] of tags) {
+    const [name, prefix] = assets[file];
+    assert.equal(
+      JSON.parse(read('node_modules/' + name + '/package.json')).version,
+      JSON.parse(read('package.json')).devDependencies[name],
+    );
+    for (const path of ['node_modules/' + name + '/' + prefix + file, 'frontend/vendor/' + file]) {
+      const actual = createHash('sha384')
+        .update(readFileSync(new URL(path, root)))
+        .digest('base64');
+      assert.equal(actual, expected, path);
+    }
   }
+});
+
+test('the reader uses the asking document and opens only cited page controls', async () => {
+  const app = await load((path) =>
+    path === '/api/chat'
+      ? reply({ answer: 'See [p. 2]', cited_pages: [2], sources: [2, 4] })
+      : reply({ text: '<img src=x> page two' }),
+  );
+  await app.send('what happened?');
+  assert.equal(app.body(0).document_id, 'a'.repeat(32));
+  assert.equal(app.window.document.querySelectorAll('.source').length, 1);
+  app.$('.source').click();
+  await tick();
+  assert.equal(app.calls[1].path, '/api/documents/coding/' + 'a'.repeat(32) + '/pages/2');
+  assert.equal(app.$('#page-text').textContent, '<img src=x> page two');
+  assert.equal(app.$('#page-text img'), null);
+});
+
+test('late search results are discarded across workspaces', async () => {
+  const slow = deferred();
+  const app = await load((path) => (path.endsWith('/search') ? slow.promise : reply({ text: 'page' })));
+  app.$('#inspect').click();
+  app.$('#term').value = 'secret';
+  app.$('#find button').click();
+  await tick();
+  app.switchTo('novel');
+  slow.resolve(reply({ matches: [{ page: 1, snippet: 'secret' }] }));
+  await tick();
+  assert.equal(app.$('#hits').textContent, '');
+  assert.equal(app.$('#term').value, '');
+  assert.equal(app.$('#reader').hidden, true);
+});
+
+test('drafts are private to each workspace and successful replacement removes old chat', async () => {
+  const app = await load((path) =>
+    path === '/api/chat' ? reply({ answer: 'old answer' }) : reply({ message: 'Updated' }),
+  );
+  app.$('#chat-input').value = 'unsent';
+  app.switchTo('novel');
+  assert.equal(app.$('#chat-input').value, '');
+  app.switchTo('coding');
+  assert.equal(app.$('#chat-input').value, 'unsent');
+  await app.send('old question');
+  await app.upload();
+  assert.equal(app.calls[1].options.body.get('expected'), 'a'.repeat(32));
+  assert.doesNotMatch(app.$('#chat-box').textContent, /old question|old answer/);
+  await app.send('new question');
+  assert.equal(app.body(2).document_id, 'd'.repeat(32));
 });

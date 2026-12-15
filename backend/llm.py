@@ -128,7 +128,10 @@ class LLMClient:
             if not self._slots.acquire(timeout=self._queue_timeout):
                 raise LLMError(429, "The server is busy. Try again shortly.")
             try:
-                text = response_text(model.invoke(messages)).strip()
+                result = model.invoke(messages)
+                metadata = getattr(result, "response_metadata", {}) or {}
+                reason = str(metadata.get("finish_reason", "")).upper()
+                text = response_text(result).strip()
             except Exception as exc:
                 status, timeout = status_of(exc), _is_timeout(exc)
                 log.warning(
@@ -142,6 +145,10 @@ class LLMClient:
                 if not retryable or attempt == self._attempts:
                     raise self._translate(status, timeout, retryable) from exc
             else:
+                if reason.endswith("MAX_TOKENS") or len(text) > 100_000:
+                    raise LLMError(
+                        502, "Gemini cut the response short. Try a narrower question."
+                    )
                 if not text:
                     raise LLMError(502, "The language model returned an empty response.")
                 return text

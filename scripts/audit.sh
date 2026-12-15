@@ -8,12 +8,10 @@
 #   memory-safety bugs in dumps()/loads(). DocMind does not call orjson itself; whether a
 #   dependency passes attacker-controlled data to it has NOT been verified.
 #
-# torch is left out: the CPU wheel (x.y.z+cpu) is not on PyPI, so pip-audit cannot check it.
-# Its advisories are therefore NOT covered here; keep it current by hand.
 set -eu
 frozen=$(mktemp)
 trap 'rm -f "$frozen"' EXIT
-pip freeze --exclude torch > "$frozen"
+python -m pip freeze > "$frozen"
 pip-audit --no-deps --disable-pip -r "$frozen" \
   --ignore-vuln PYSEC-2026-311 \
   --ignore-vuln PYSEC-2026-3813 \

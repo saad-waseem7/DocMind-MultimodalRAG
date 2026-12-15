@@ -1,333 +1,783 @@
 'use strict';
 
+const $ = (id) => document.getElementById(id);
 const API_BASE = window.location.origin;
-// These limits mirror backend/main.py.
 const MAX_MESSAGE_CHARS = 4000;
 const MAX_HISTORY_MESSAGES = 20;
 const MAX_HISTORY_CONTENT_CHARS = 20000;
-const TOKEN_KEY = 'docmind-token';
-
-const fileInput = document.getElementById('pdf-upload');
-const dropZone = document.getElementById('drop-zone');
-const uploadStatus = document.getElementById('upload-status');
-const uploadSuccess = document.getElementById('upload-success');
-const successText = document.getElementById('success-text');
-const chatInput = document.getElementById('chat-input');
-const sendBtn = document.getElementById('send-btn');
-const chatBox = document.getElementById('chat-box');
-
-// Each mode owns its DOM log, so a late response is appended to the mode that asked
-// for it, never to whichever tab happens to be open.
-const welcome = chatBox.querySelector('.message');
-const modes = Object.fromEntries(['coding', 'novel', 'manga'].map((name) => {
-    const log = document.createElement('div');
-    log.className = 'mode-log';
-    log.dataset.mode = name;
-    log.appendChild(welcome.cloneNode(true));
-    return [name, {
-        log, history: [], successMsg: '', uploading: false, pending: false, generation: 0,
-    }];
-}));
+const fileInput = $('pdf-upload');
+const dropZone = $('drop-zone');
+const chatInput = $('chat-input');
+const sendBtn = $('send-btn');
+const chatBox = $('chat-box');
+const panel = $('panel');
+const options = $('options');
+const names = { coding: 'Textbook', novel: 'Novel', manga: 'Manga & comics' };
+const modes = Object.fromEntries(
+  Object.keys(names).map((name) => [
+    name,
+    {
+      log: element('div', 'mode-log'),
+      history: [],
+      doc: null,
+      generation: 0,
+      draft: '',
+      pending: false,
+      uploading: false,
+      successMsg: '',
+      transcript: [],
+    },
+  ]),
+);
 let currentMode = 'coding';
-chatBox.replaceChildren(modes[currentMode].log);
+let settings = {};
+let requestedMode = null;
+let revision = 0;
+let memoryToken = '';
+let readerRequest = 0;
+let searchRequest = 0;
 
-function renderControls() {
-    const state = modes[currentMode];
-    uploadStatus.classList.toggle('hidden', !state.uploading);
-    uploadSuccess.classList.toggle('hidden', state.uploading || !state.successMsg);
-    successText.textContent = state.successMsg;
-    sendBtn.disabled = state.pending || state.uploading;
+function icon(name) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', 'glyph');
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS(svg.namespaceURI, 'use');
+  use.setAttribute('href', '#i-' + name);
+  svg.append(use);
+  return svg;
 }
-
-function setMode(mode) {
-    if (!Object.hasOwn(modes, mode)) return;
-    currentMode = mode;
-    document.querySelectorAll('.mode-btn').forEach((button) => {
-        button.classList.toggle('active', button.dataset.mode === mode);
-    });
-    chatBox.replaceChildren(modes[mode].log);
-    renderControls();
-    chatBox.scrollTop = chatBox.scrollHeight;
+function button(text, handler, style = 'outline') {
+  const btn = element('button', style, text);
+  btn.type = 'button';
+  btn.addEventListener('click', handler);
+  return btn;
 }
-
-// ----- API -----------------------------------------------------------------
-function storedToken() {
-    try {
-        return window.sessionStorage.getItem(TOKEN_KEY) || '';
-    } catch {
-        return '';
-    }
+function notice(text = '') {
+  $('notice').textContent = text;
+  $('notice').hidden = !text;
 }
-
-let memoryToken = storedToken();
+function dialog(title, ...nodes) {
+  $('panel-title').textContent = title;
+  options.replaceChildren(...nodes);
+  if (!panel.open) panel.showModal();
+}
+function accessToken() {
+  return new Promise((resolve) => {
+    const field = element('input');
+    field.type = 'password';
+    field.placeholder = 'App access token';
+    field.setAttribute('aria-label', 'App access token');
+    const submit = () => panel.close(field.value.trim() ? 'submit' : '');
+    field.onkeydown = (e) => {
+      if (e.key === 'Enter') submit();
+    };
+    panel.returnValue = '';
+    panel.addEventListener(
+      'close',
+      () => {
+        resolve(panel.returnValue === 'submit' ? field.value.trim() : '');
+        field.value = '';
+      },
+      { once: true },
+    );
+    dialog(
+      'Unlock DocMind',
+      element('p', '', 'Enter the shared app token for this tab. Never enter a Gemini key here.'),
+      field,
+      button('Unlock', submit, 'primary'),
+    );
+    field.focus();
+  });
+}
 
 async function api(path, options = {}, mayPrompt = true) {
-    const headers = { ...options.headers };
-    if (memoryToken) headers.Authorization = `Bearer ${memoryToken}`;
-    const response = await fetch(`${API_BASE}${path}`, { ...options, headers });
-
-    if (response.status === 401 && mayPrompt) {
-        const entered = window.prompt('This server requires an access token:');
-        if (entered) {
-            memoryToken = entered.trim();
-            try {
-                window.sessionStorage.setItem(TOKEN_KEY, memoryToken);
-            } catch {
-                // Storage can be unavailable; the token then lasts until reload.
-            }
-            return api(path, options, false);
-        }
-    }
-
-    let data;
-    try {
-        data = await response.json();
-    } catch {
-        data = {};
-    }
-    if (!response.ok || data.error) {
-        throw new Error(data.error || `The server returned HTTP ${response.status}.`);
-    }
-    return data;
+  const headers = { ...options.headers };
+  if (memoryToken) headers.Authorization = `Bearer ${memoryToken}`;
+  const response = await fetch(API_BASE + path, { ...options, headers, redirect: 'error' });
+  if (response.status === 401 && mayPrompt) {
+    memoryToken = await accessToken();
+    if (memoryToken) return api(path, options, false);
+  }
+  const data = await response.json().catch(() => ({ error: 'Invalid server response.' }));
+  if (!response.ok || data.error) {
+    const error = new Error(data.error || `The server returned HTTP ${response.status}.`);
+    error.status = response.status;
+    throw error;
+  }
+  return data;
 }
-
 function describeError(error) {
-    // fetch() rejects with TypeError when the server cannot be reached.
-    return error instanceof TypeError
-        ? 'Failed to connect to the server. Is the backend running?'
-        : error.message;
+  return error instanceof TypeError
+    ? 'Cannot reach DocMind. Check the server and retry.'
+    : error.message;
 }
-
+function json(data) {
+  return { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) };
+}
+function endpoint(mode) {
+  return '/api/documents/' + mode + '/' + modes[mode].doc.document_id;
+}
 // ----- Rendering -----------------------------------------------------------
 const SANITIZE_OPTIONS = {
-    USE_PROFILES: { html: true },
-    // No images or other auto-loading content: a hostile document could otherwise make
-    // the model emit a URL that leaks data as soon as it is rendered.
-    FORBID_TAGS: [
-        'img', 'picture', 'source', 'video', 'audio', 'track', 'style', 'form', 'input',
-        'button', 'textarea', 'select', 'dialog', 'iframe', 'map', 'area',
-    ],
-    FORBID_ATTR: ['style', 'id', 'name', 'background', 'poster'],
-    RETURN_DOM_FRAGMENT: true,
+  // Allow ordinary Markdown, never media, forms, inline styles or event handlers.
+  ALLOWED_TAGS: [
+    'a',
+    'p',
+    'br',
+    'strong',
+    'em',
+    'del',
+    'blockquote',
+    'pre',
+    'code',
+    'ul',
+    'ol',
+    'li',
+    'h1',
+    'h2',
+    'h3',
+    'h4',
+    'h5',
+    'h6',
+    'table',
+    'thead',
+    'tbody',
+    'td',
+    'th',
+    'tr',
+    'hr',
+  ],
+  ALLOWED_ATTR: ['class', 'href', 'title'],
+  ALLOW_DATA_ATTR: false,
+  ALLOW_ARIA_ATTR: false,
+  RETURN_DOM_FRAGMENT: true,
 };
 
 function renderMarkdown(text) {
-    const fragment = DOMPurify.sanitize(marked.parse(String(text)), SANITIZE_OPTIONS);
+  const fragment = DOMPurify.sanitize(marked.parse(String(text)), SANITIZE_OPTIONS);
 
-    fragment.querySelectorAll('[class]').forEach((element) => {
-        const language = element.tagName === 'CODE'
-            && /(?:^|\s)(language-[\w+-]+)/.exec(element.className);
-        if (language) element.className = language[1];
-        else element.removeAttribute('class');
-    });
-    fragment.querySelectorAll('a[href]').forEach((link) => {
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
-    });
-    fragment.querySelectorAll('pre > code').forEach(decorateCodeBlock);
-    return fragment;
+  fragment.querySelectorAll('[class]').forEach((element) => {
+    const language = element.tagName === 'CODE' && /(?:^|\s)(language-[\w+-]+)/.exec(element.className);
+    if (language) element.className = language[1];
+    else element.removeAttribute('class');
+  });
+  fragment.querySelectorAll('a[href]').forEach((link) => {
+    if (!/^https?:\/\//i.test(link.getAttribute('href'))) {
+      link.removeAttribute('href');
+      return;
+    }
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+  });
+  fragment.querySelectorAll('pre > code').forEach(decorateCodeBlock);
+  return fragment;
 }
 
 function element(tag, className, text) {
-    const node = document.createElement(tag);
-    if (className) node.className = className;
-    if (text !== undefined) node.textContent = text;
-    return node;
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
 }
 
 function decorateCodeBlock(code) {
-    const requested = code.className.replace('language-', '');
-    const raw = code.textContent;
-    let label = 'plaintext';
-    if (requested && window.hljs.getLanguage(requested)) {
-        label = requested;
-        code.innerHTML = window.hljs.highlight(raw, { language: requested }).value;
+  const requested = code.className.replace('language-', '');
+  const raw = code.textContent;
+  let label = 'plaintext';
+  if (raw.length < 30000 && requested && window.hljs.getLanguage(requested)) {
+    label = requested;
+    code.innerHTML = window.hljs.highlight(raw, { language: requested }).value;
+  }
+  code.classList.add('hljs');
+
+  const container = element('div', 'code-container');
+  const header = element('div', 'code-header');
+  const button = element('button', 'copy-btn', 'Copy');
+  button.type = 'button';
+  button.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(raw);
+      button.textContent = 'Copied!';
+    } catch {
+      button.textContent = 'Copy failed';
     }
-    code.classList.add('hljs');
+    setTimeout(() => {
+      button.textContent = 'Copy';
+    }, 2000);
+  });
+  header.append(element('span', 'lang-label', label), button);
 
-    const container = element('div', 'code-container');
-    const header = element('div', 'code-header');
-    const button = element('button', 'copy-btn', 'Copy');
-    button.type = 'button';
-    button.addEventListener('click', async () => {
-        try {
-            await navigator.clipboard.writeText(raw);
-            button.textContent = 'Copied!';
-        } catch {
-            button.textContent = 'Copy failed';
-        }
-        setTimeout(() => { button.textContent = 'Copy'; }, 2000);
-    });
-    header.append(element('span', 'lang-label', label), button);
-
-    const pre = code.parentElement;
-    pre.replaceWith(container);
-    container.append(header, pre);
+  const pre = code.parentElement;
+  pre.replaceWith(container);
+  container.append(header, pre);
 }
+
+function setTheme(dark) {
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  $('theme').replaceChildren(icon(dark ? 'sun' : 'moon'));
+  $('theme').setAttribute('aria-pressed', String(dark));
+  try {
+    localStorage.setItem('docmind-theme', dark ? 'dark' : 'light');
+  } catch {
+    /* Private browsing */
+  }
+}
+let chosen;
+try {
+  chosen = localStorage.getItem('docmind-theme');
+} catch {
+  /* Use system theme */
+}
+setTheme(chosen ? chosen === 'dark' : window.matchMedia?.('(prefers-color-scheme: dark)').matches);
+$('theme').onclick = () => setTheme(document.documentElement.dataset.theme !== 'dark');
+$('settings').onclick = () => {
+  dialog(
+    'Settings',
+    element('h3', '', 'Appearance'),
+    button('Switch light / dark theme', () => $('theme').click()),
+    element('h3', '', 'Processing'),
+    element(
+      'p',
+      '',
+      [
+        settings.llm_configured
+          ? 'Gemini key configured. Requests may use billable quota.'
+          : 'Gemini unavailable. Page lookup and search work locally.',
+        settings.local_ocr ? 'Local English OCR enabled for scans.' : 'Local scan OCR disabled.',
+        'Text embeddings run on your CPU. Questions, relevant text and manga images go to Gemini. Chat stays in this tab until you clear it or reload.',
+      ].join(' '),
+    ),
+    button('Refresh library', () => {
+      panel.close();
+      home();
+    }),
+  );
+};
+
+function metadata(doc) {
+  const fields = [doc.page_count + ' ' + (doc.page_count === 1 ? 'page' : 'pages')];
+  if (doc.byte_count)
+    fields.push(
+      doc.byte_count < 1048576
+        ? Math.ceil(doc.byte_count / 1024) + ' KB'
+        : (doc.byte_count / 1048576).toFixed(1) + ' MB',
+    );
+  if (doc.indexed_at)
+    fields.push(
+      new Date(doc.indexed_at).toLocaleDateString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      }),
+    );
+  return fields.join('  ·  ');
+}
+function renderControls() {
+  const state = modes[currentMode];
+  $('upload-status').classList.toggle('hidden', !state.uploading);
+  $('upload-status').querySelector('span').textContent = state.progress || '';
+  $('upload-success').classList.toggle('hidden', state.uploading || !state.successMsg);
+  $('success-text').textContent = state.successMsg;
+  sendBtn.disabled = state.pending || state.uploading;
+  $('summary').disabled = sendBtn.disabled || !settings.llm_configured;
+  $('clear').disabled = !state.log.childElementCount || state.pending;
+  $('export').disabled = !state.transcript.length;
+  $('manage').disabled = state.uploading;
+  const empty = !state.log.childElementCount;
+  $('starters').hidden = !empty;
+  chatBox.hidden = empty;
+  $('suggest').hidden = !settings.llm_configured;
+  $('suggest').disabled = state.uploading;
+  $('suggest').textContent = {
+    coding: 'Explain a concept',
+    novel: 'Meet the characters',
+    manga: 'Explore the dialogue',
+  }[currentMode];
+  $('choose').disabled = !settings.max_upload_bytes;
+  $('workspace').setAttribute('aria-busy', String(state.uploading));
+  $('count').textContent = Object.values(modes).filter((s) => s.doc).length + ' of 3 in use';
+  document.querySelectorAll('.mode-btn').forEach((btn) => {
+    const item = modes[btn.dataset.mode];
+    const doc = item.doc;
+    btn.disabled = item.uploading || !settings.max_upload_bytes;
+    btn.querySelector('.description').textContent = doc?.filename || btn.dataset.description;
+    btn.querySelector('.metadata').textContent = doc ? metadata(doc) : '';
+    btn
+      .querySelector('.action')
+      .replaceChildren(
+        icon(doc ? 'next' : 'plus'),
+        item.uploading ? 'Processing…' : doc ? 'Open workspace' : 'Add PDF',
+      );
+  });
+  if (state.doc) {
+    $('filename').textContent = state.doc.filename;
+    $('metadata').textContent = metadata(state.doc);
+    $('doc-icon').dataset.type = currentMode;
+    $('doc-icon').replaceChildren(icon(currentMode));
+    $('warnings').textContent = (state.doc.warnings || []).join(' ');
+    $('hint').textContent = settings.llm_configured
+      ? 'Check AI answers against the source pages.'
+      : 'Gemini is off. Try “page 1” or “page 2 line 3”.';
+  }
+}
+function closeReader() {
+  readerRequest++;
+  searchRequest++;
+  $('reader').hidden = true;
+  $('page-text').replaceChildren();
+  $('hits').replaceChildren();
+  $('term').value = '';
+}
+function setMode(mode) {
+  const old = modes[currentMode];
+  old.draft = chatInput.value;
+  currentMode = mode;
+  const state = modes[mode];
+  chatInput.value = state.draft;
+  closeReader();
+  notice();
+  $('library').hidden = !!state.doc;
+  $('workspace').hidden = !state.doc;
+  chatBox.replaceChildren(state.log);
+  renderControls();
+  chatBox.scrollTop = chatBox.scrollHeight;
+}
+function reset(mode, doc) {
+  const state = modes[mode];
+  state.generation++;
+  state.doc = doc;
+  state.log.replaceChildren();
+  state.history = [];
+  state.transcript = [];
+  state.pending = false;
+  state.draft = '';
+  state.successMsg = '';
+  if (mode === currentMode) {
+    chatInput.value = '';
+    closeReader();
+    if (!doc) {
+      $('workspace').hidden = true;
+      $('library').hidden = false;
+    }
+  }
+}
+async function loadDocuments() {
+  const ticket = ++revision;
+  try {
+    const docs = await api('/api/documents');
+    if (ticket !== revision) return;
+    for (const mode of Object.keys(names)) {
+      const info = docs[mode] || null;
+      if (modes[mode].doc?.document_id !== info?.document_id) reset(mode, info);
+    }
+    renderControls();
+    const capabilities = await api('/api/settings');
+    if (ticket !== revision) return;
+    settings = capabilities;
+    $('health').textContent = settings.llm_configured ? 'Gemini configured' : 'Local only';
+    $('health').className = 'connected';
+    $('limit').textContent =
+      'Up to ' +
+      Math.floor(settings.max_upload_bytes / 1048576) +
+      ' MB per PDF · ' +
+      settings.max_pdf_pages.toLocaleString() +
+      ' pages';
+    renderControls();
+  } catch (error) {
+    if (ticket !== revision) return;
+    $('health').textContent = 'Disconnected';
+    $('health').className = '';
+    notice(describeError(error));
+  }
+}
+function home() {
+  $('workspace').hidden = true;
+  $('library').hidden = false;
+  closeReader();
+  notice();
+  loadDocuments();
+}
+$('home').onclick = $('brand').onclick = $('refresh').onclick = home;
 
 function messageShell(isUser) {
-    const message = element('div', `message ${isUser ? 'user-msg' : 'system-msg'}`);
-    const avatar = element('div', 'avatar');
-    avatar.appendChild(element('i', `fa-solid ${isUser ? 'fa-user' : 'fa-robot'}`));
-    const bubble = element('div', 'msg-bubble');
-    message.append(avatar, bubble);
-    return { message, bubble };
+  const message = element('div', 'message ' + (isUser ? 'user-msg' : 'system-msg'));
+  const bubble = element('div', 'msg-bubble');
+  if (!isUser) message.append(element('strong', 'author', 'DocMind'));
+  message.append(bubble);
+  return { message, bubble };
 }
-
 function append(mode, node) {
-    modes[mode].log.appendChild(node);
-    if (mode === currentMode) chatBox.scrollTop = chatBox.scrollHeight;
+  const log = modes[mode].log;
+  log.appendChild(node);
+  while (log.childElementCount > 80) log.firstChild.remove();
+  if (mode === currentMode) {
+    const last = log.lastElementChild;
+    chatBox.scrollTop = Math.min(
+      chatBox.scrollHeight,
+      chatBox.scrollTop + last.getBoundingClientRect().top - chatBox.getBoundingClientRect().top - 15,
+    );
+  }
 }
-
-function addMessage(mode, text, { isUser = false, sources = [] } = {}) {
-    const { message, bubble } = messageShell(isUser);
-    if (isUser) bubble.appendChild(element('div', 'plain-text', text));
-    else bubble.appendChild(renderMarkdown(text));
-    if (sources.length) {
-        const label = `Source pages (PDF viewer): ${sources.join(', ')}`;
-        bubble.appendChild(element('div', 'sources', label));
-    }
-    append(mode, message);
+function addMessage(mode, text, { isUser = false, sources = [], cited_pages = [], error = false } = {}) {
+  const { message, bubble } = messageShell(isUser);
+  if (isUser || error || !window.DOMPurify || !window.marked || !window.hljs) {
+    bubble.appendChild(element('div', 'plain-text', text));
+  } else bubble.appendChild(renderMarkdown(text));
+  if (sources.length) {
+    const pages = cited_pages.length ? cited_pages : sources;
+    const label = cited_pages.length
+      ? 'Cited pages: '
+      : text.startsWith('Page ') && text.includes(', extracted ')
+        ? 'Quoted pages: '
+        : 'Context pages: ';
+    const links = element('div', 'sources', label);
+    for (const page of pages) links.append(button(String(page), () => readPage(page), 'source'));
+    bubble.append(links);
+  }
+  append(mode, message);
 }
-
-// ----- Chat ----------------------------------------------------------------
 function clip(text) {
-    // Cut by code points so that a surrogate pair is never split.
-    return Array.from(text).slice(0, MAX_HISTORY_CONTENT_CHARS).join('');
+  return Array.from(text).slice(0, MAX_HISTORY_CONTENT_CHARS).join('');
 }
-
 async function sendMessage() {
-    const mode = currentMode;
-    const state = modes[mode];
-    const text = chatInput.value.trim();
-    if (!text || state.pending || state.uploading) return;
-    if (Array.from(text).length > MAX_MESSAGE_CHARS) {
-        window.alert(`Messages are limited to ${MAX_MESSAGE_CHARS} characters.`);
-        return;
+  const mode = currentMode,
+    state = modes[mode],
+    text = chatInput.value.trim();
+  if (!text || state.pending || state.uploading || !state.doc) return;
+  if (Array.from(text).length > MAX_MESSAGE_CHARS) {
+    notice('Messages are limited to 4000 characters.');
+    return;
+  }
+  notice();
+  addMessage(mode, text, { isUser: true });
+  chatInput.value = '';
+  const loading = messageShell(false);
+  loading.message.classList.add('loading');
+  loading.bubble.textContent = text.includes('entire document')
+    ? 'Reading sections and preparing a summary…'
+    : 'Finding relevant passages…';
+  append(mode, loading.message);
+  const generation = state.generation;
+  state.pending = true;
+  renderControls();
+  try {
+    const data = await api(
+      '/api/chat',
+      json({
+        message: text,
+        book_type: mode,
+        document_id: state.doc.document_id,
+        history: state.history,
+      }),
+    );
+    loading.message.remove();
+    if (generation !== state.generation) return;
+    if (data.document_id && data.document_id !== state.doc.document_id)
+      throw new Error('The document changed. Refresh the library.');
+    addMessage(mode, data.answer, data);
+    state.transcript.push({ text, answer: data.answer, pages: data.cited_pages || data.sources || [] });
+    if (state.transcript.length > 40) state.transcript.shift();
+    state.history.push(
+      { role: 'user', content: text },
+      { role: 'assistant', content: clip(data.answer) },
+    );
+    state.history.splice(0, state.history.length - MAX_HISTORY_MESSAGES);
+  } catch (error) {
+    loading.message.remove();
+    if (generation !== state.generation) return;
+    addMessage(mode, describeError(error), { error: true });
+    if (error.status === 409) {
+      await loadDocuments();
+      notice(describeError(error));
     }
-
-    addMessage(mode, text, { isUser: true });
-    chatInput.value = '';
-    const loading = messageShell(false);
-    loading.message.classList.add('loading');
-    loading.bubble.appendChild(element('div', 'loader loader-sm'));
-    append(mode, loading.message);
-
-    const generation = state.generation;
-    state.pending = true;
+  } finally {
+    if (generation === state.generation) state.pending = false;
     renderControls();
-    try {
-        const data = await api('/api/chat', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                message: text, book_type: mode, history: state.history,
-            }),
-        });
-        loading.message.remove();
-        // The document was replaced while this request ran, so neither the answer nor
-        // its history entry belongs to the new document.
-        if (generation !== state.generation) return;
-        addMessage(mode, data.answer, { sources: data.sources });
-        state.history.push(
-            { role: 'user', content: text },
-            { role: 'assistant', content: clip(data.answer) },
-        );
-        state.history.splice(0, state.history.length - MAX_HISTORY_MESSAGES);
-    } catch (error) {
-        loading.message.remove();
-        if (generation !== state.generation) return; // A stale error is not news either.
-        addMessage(mode, `❌ Error: ${describeError(error)}`);
-    } finally {
-        state.pending = false;
-        renderControls();
-    }
+  }
 }
-
-// ----- Upload --------------------------------------------------------------
-async function uploadFile(file) {
-    const mode = currentMode;
-    const state = modes[mode];
-    if (!file.name.toLowerCase().endsWith('.pdf')) {
-        window.alert('Please choose a PDF file.');
-        return;
-    }
-    if (file.size === 0) {
-        window.alert('That file is empty.');
-        return;
-    }
-    if (state.uploading) {
-        window.alert('An upload for this mode is still processing.');
-        return;
-    }
-
-    const form = new FormData();
-    form.append('file', file);
-    form.append('book_type', mode);
-    state.uploading = true;
-    renderControls();
-    try {
-        const data = await api('/api/upload', { method: 'POST', body: form });
-        state.successMsg = data.message;
-        // Always start a new generation, even with no history yet: a request that is
-        // still in flight was asked about the previous document.
-        const hadContext = state.history.length > 0 || state.pending;
-        state.generation += 1;
-        state.history = [];
-        if (hadContext) {
-            addMessage(mode, '_New document loaded. Earlier context was cleared._');
-        }
-    } catch (error) {
-        // The server keeps the previous document, so its status stays visible.
-        window.alert(`Upload failed (${mode}): ${describeError(error)}`);
-    } finally {
-        state.uploading = false;
+sendBtn.onclick = sendMessage;
+chatInput.onkeydown = (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    sendMessage();
+  }
+};
+$('preview').onclick = () => readPage(1);
+$('search').onclick = () => $('inspect').click();
+$('suggest').onclick = () => {
+  const prompts = {
+    coding: 'Explain one central concept with an example from the document.',
+    novel: 'Who are the main characters and how are they connected?',
+    manga: 'What does the dialogue reveal about the characters?',
+  };
+  if (!chatInput.value.trim()) chatInput.value = prompts[currentMode];
+  chatInput.focus();
+};
+$('summary').onclick = () => {
+  const draft = chatInput.value;
+  chatInput.value = 'Summarize the entire document. Organize the key points by section and cite pages.';
+  sendMessage();
+  chatInput.value = draft;
+};
+$('clear').onclick = () => {
+  dialog(
+    'Clear conversation?',
+    element('p', '', 'Remove the chat from this tab and keep the indexed document.'),
+    button(
+      'Clear chat',
+      () => {
+        panel.close();
+        reset(currentMode, modes[currentMode].doc);
         renderControls();
-    }
+      },
+      'danger',
+    ),
+  );
+};
+$('export').onclick = () => {
+  const state = modes[currentMode];
+  const parts = state.transcript.map(
+    (t) =>
+      '## ' + t.text + '\n\n' + t.answer + (t.pages.length ? '\n\nPages ' + t.pages.join(', ') : ''),
+  );
+  const url = URL.createObjectURL(
+    new Blob([['# ' + state.doc.filename, ...parts].join('\n\n')], { type: 'text/markdown' }),
+  );
+  const a = element('a');
+  a.href = url;
+  a.download = 'DocMind-chat.md';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+
+function choose(mode = null) {
+  requestedMode = mode;
+  fileInput.click();
 }
-
-// ----- Events --------------------------------------------------------------
-document.querySelectorAll('.mode-btn').forEach((button) => {
-    button.addEventListener('click', () => setMode(button.dataset.mode));
-});
-fileInput.addEventListener('change', () => {
-    const [file] = fileInput.files;
-    if (file) uploadFile(file);
-    fileInput.value = ''; // Allows choosing the same file again.
-});
-dropZone.addEventListener('dragover', (event) => {
-    event.preventDefault();
-    dropZone.classList.add('dragover');
-});
-dropZone.addEventListener('dragleave', (event) => {
-    event.preventDefault();
-    dropZone.classList.remove('dragover');
-});
-dropZone.addEventListener('drop', (event) => {
-    event.preventDefault();
-    dropZone.classList.remove('dragover');
-    const [file] = event.dataTransfer.files;
-    if (file) uploadFile(file);
-});
-sendBtn.addEventListener('click', sendMessage);
-chatInput.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
-        event.preventDefault();
-        sendMessage();
-    }
-});
-
-async function loadDocuments() {
+$('choose').onclick = () => choose();
+for (const btn of document.querySelectorAll('.mode-btn')) {
+  const mode = btn.dataset.mode;
+  btn.dataset.description = btn.querySelector('.description').textContent;
+  btn.onclick = () => {
+    setMode(mode);
+    if (!modes[mode].doc) choose(mode);
+  };
+}
+function prepare(file, mode) {
+  notice();
+  if (!settings.max_upload_bytes) return notice('Refresh the library to connect before uploading.');
+  if (!file.name.toLowerCase().endsWith('.pdf') || !file.size)
+    return notice('Choose a non-empty PDF file.');
+  if (file.size > settings.max_upload_bytes) return notice('This PDF exceeds the upload limit.');
+  const picker = element('select');
+  picker.setAttribute('aria-label', 'Workspace');
+  for (const key of Object.keys(names)) picker.add(new Option(names[key], key));
+  picker.value = mode || Object.keys(names).find((key) => !modes[key].doc) || 'coding';
+  const warning = element('p');
+  const submit = button(
+    'Upload',
+    () => {
+      panel.close();
+      if (modes[picker.value].doc?.document_id !== shownVersion) {
+        notice('Workspace changed. Choose the file again to review replacement.');
+        return;
+      }
+      setMode(picker.value);
+      uploadFile(file, picker.value);
+    },
+    'primary',
+  );
+  let shownVersion;
+  picker.onchange = () => {
+    const state = modes[picker.value];
+    shownVersion = state.doc?.document_id;
+    const manga = picker.value === 'manga';
+    const info = manga
+      ? settings.llm_configured
+        ? 'Gemini will receive up to ' +
+          settings.max_manga_pages +
+          ' page images for dialogue OCR. This can use billable quota.'
+        : 'Manga OCR requires Gemini.'
+      : 'Text is indexed locally on your CPU.';
+    warning.textContent =
+      info + (state.doc ? ' This replaces ' + state.doc.filename + ' and clears its chat.' : '');
+    submit.textContent = state.doc ? 'Replace PDF' : 'Upload PDF';
+    submit.disabled = state.uploading || (manga && !settings.llm_configured);
+  };
+  picker.onchange();
+  dialog('Choose a workspace', element('strong', 'selected-file', file.name), picker, warning, submit);
+}
+fileInput.onchange = () => {
+  const [file] = fileInput.files;
+  if (file) prepare(file, requestedMode);
+  fileInput.value = '';
+};
+dropZone.ondragover = (e) => {
+  e.preventDefault();
+  dropZone.classList.add('dragover');
+};
+dropZone.ondragleave = () => dropZone.classList.remove('dragover');
+dropZone.ondrop = (e) => {
+  e.preventDefault();
+  dropZone.classList.remove('dragover');
+  if (e.dataTransfer.files.length !== 1) return notice('Drop one PDF at a time.');
+  prepare(e.dataTransfer.files[0], null);
+};
+async function uploadFile(file, mode) {
+  const state = modes[mode];
+  if (state.uploading) return;
+  revision++;
+  const form = new FormData();
+  form.append('file', file);
+  form.append('book_type', mode);
+  form.append('expected', state.doc?.document_id || 'empty');
+  state.uploading = true;
+  state.progress = 'Uploading ' + file.name + '…';
+  const poll = async () => {
     try {
-        const documents = await api('/api/documents');
-        for (const [mode, info] of Object.entries(documents)) {
-            if (info && Object.hasOwn(modes, mode) && !modes[mode].successMsg) {
-                modes[mode].successMsg = `Loaded: ${info.filename}`;
-            }
-        }
+      const { stage } = await api('/api/progress/' + mode, {}, false);
+      if (stage && state.uploading) {
+        state.progress = stage;
         renderControls();
+      }
     } catch {
-        // Not fatal: uploading and chatting report their own errors.
+      /* Upload result is authoritative. */
     }
+  };
+  const timer = setInterval(poll, 1800);
+  renderControls();
+  try {
+    const data = await api('/api/upload', { method: 'POST', body: form });
+    const hadContext = state.history.length > 0 || state.pending;
+    revision++;
+    reset(mode, data.document);
+    state.successMsg = data.message;
+    if (hadContext) addMessage(mode, 'Earlier context was cleared. This is a new document.');
+    if (mode === currentMode) setMode(mode);
+    setTimeout(() => {
+      if (state.doc === data.document) {
+        state.successMsg = '';
+        renderControls();
+      }
+    }, 5000);
+  } catch (error) {
+    if (error.status === 409) await loadDocuments();
+    notice('Upload failed (' + mode + '). ' + describeError(error));
+  } finally {
+    clearInterval(timer);
+    state.uploading = false;
+    renderControls();
+  }
 }
+$('manage').onclick = () => {
+  const mode = currentMode,
+    doc = modes[mode].doc;
+  const remove = button(
+    'Delete PDF',
+    () => {
+      dialog(
+        'Delete document?',
+        element(
+          'p',
+          '',
+          'Remove ' + doc.filename + ' and its index from this workspace? This cannot be undone.',
+        ),
+        button(
+          'Delete permanently',
+          async () => {
+            panel.close();
+            try {
+              await api('/api/documents/' + mode + '/' + doc.document_id, { method: 'DELETE' });
+              reset(mode, null);
+              home();
+            } catch (error) {
+              notice(describeError(error));
+            }
+          },
+          'danger',
+        ),
+      );
+    },
+    'danger',
+  );
+  dialog(
+    'Manage document',
+    element('strong', 'selected-file', doc.filename),
+    element('p', '', metadata(doc)),
+    element(
+      'p',
+      '',
+      doc.processed_pages
+        ? doc.processed_pages + ' pages processed · ' + doc.text_pages + ' with text'
+        : 'Previously indexed document',
+    ),
+    button('Replace PDF', () => {
+      panel.close();
+      choose(mode);
+    }),
+    remove,
+  );
+};
+async function readPage(number) {
+  const doc = modes[currentMode].doc;
+  if (!doc || !Number.isInteger(number) || number < 1 || number > doc.page_count) return;
+  const ticket = ++readerRequest;
+  $('reader').hidden = false;
+  $('page').max = String(doc.page_count);
+  $('page').value = number;
+  $('total').textContent = 'of ' + doc.page_count;
+  $('prev').disabled = number === 1;
+  $('next').disabled = number === doc.page_count;
+  const target = $('page-text');
+  target.textContent = 'Loading page…';
+  try {
+    const data = await api(endpoint(currentMode) + '/pages/' + number);
+    if (ticket !== readerRequest) return;
+    target.textContent =
+      data.text === null
+        ? 'This page was outside the processing limit.'
+        : data.text || 'No readable text on this page.';
+    target.scrollTop = 0;
+  } catch (error) {
+    if (ticket === readerRequest) target.textContent = describeError(error);
+  }
+}
+$('inspect').onclick = () => {
+  readPage(1);
+  $('term').focus();
+};
+$('close-reader').onclick = closeReader;
+$('pager').onsubmit = (e) => {
+  e.preventDefault();
+  readPage(Number($('page').value));
+};
+$('prev').onclick = () => readPage(Number($('page').value) - 1);
+$('next').onclick = () => readPage(Number($('page').value) + 1);
+$('find').onsubmit = async (e) => {
+  e.preventDefault();
+  const term = $('term').value.trim();
+  if (!term) return;
+  const ticket = ++searchRequest;
+  const hits = $('hits');
+  hits.textContent = 'Searching…';
+  try {
+    const data = await api(endpoint(currentMode) + '/search', json({ term }));
+    if (ticket !== searchRequest) return;
+    hits.textContent =
+      data.matches.length === 50
+        ? 'First 50 matching pages'
+        : data.matches.length
+          ? ''
+          : 'No matching pages.';
+    for (const hit of data.matches)
+      hits.append(button('Page ' + hit.page + ' · ' + hit.snippet, () => readPage(hit.page), 'hit'));
+  } catch (error) {
+    if (ticket === searchRequest) hits.textContent = describeError(error);
+  }
+};
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !panel.open) closeReader();
+});
+setMode('coding');
 loadDocuments();
+$('notice').onclick = () => notice();

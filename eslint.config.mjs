@@ -2,6 +2,7 @@ import js from '@eslint/js';
 import globals from 'globals';
 
 export default [
+  { ignores: ['frontend/vendor/**'] },
   js.configs.recommended,
   {
     files: ['frontend/**/*.js'],
@@ -11,7 +12,11 @@ export default [
     },
   },
   {
-    files: ['tests/frontend/**/*.mjs'],
+    files: ['tests/frontend/**/*.mjs', 'scripts/assets.mjs'],
     languageOptions: { globals: globals.node },
+  },
+  {
+    files: ['tests/frontend/browser.mjs'],
+    languageOptions: { globals: { ...globals.node, ...globals.browser } },
   },
 ];

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "harden/**"]
+    branches: [main, "harden/**", "codex/**"]
   pull_request:
 
 permissions:
@@ -32,6 +32,22 @@ jobs:
       - name: Real embedding model smoke test
         if: runner.os == 'Linux'
         run: pytest -q -m real_embeddings
+      - name: Local English OCR smoke test
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tesseract-ocr-eng
+          TESSDATA_PREFIX=$(dirname "$(dpkg -L tesseract-ocr-eng | grep /eng.traineddata$)") pytest -q -m local_ocr
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        if: runner.os == 'Linux'
+        with:
+          node-version: 22
+          cache: npm
+      - name: Browser workflow with local embeddings
+        if: runner.os == 'Linux'
+        run: |
+          npm ci
+          pytest -q -m browser
       - name: Dependency audit
         if: runner.os == 'Linux'
         run: sh scripts/audit.sh
@@ -48,5 +64,3 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm audit
-      - name: Verify CDN integrity hashes against the live files
-        run: python3 scripts/check_sri.py

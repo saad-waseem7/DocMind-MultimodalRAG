@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -22,10 +23,24 @@ _ERRORS: dict[str, tuple[int, str]] = {
 _UNREADABLE = (400, "The PDF is malformed or too complex to process.")
 
 
-def _run(command: str, source: Path, args: list[int], timeout: float) -> bytes:
+def _run(
+    command: str,
+    source: Path,
+    args: list[int],
+    timeout: float,
+    tessdata: Path | None = None,
+) -> bytes:
     with tempfile.TemporaryDirectory(prefix="docmind-pdf-") as workdir:
         output = Path(workdir) / "result"
         argv = [sys.executable, "-I", str(WORKER), command, str(source), str(output)]
+        # Keep application credentials out of the parser process.
+        env = {
+            k: os.environ[k]
+            for k in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LANG")
+            if k in os.environ
+        }
+        if tessdata:
+            env["TESSDATA_PREFIX"] = str(tessdata)
         try:
             result = subprocess.run(
                 argv + [str(a) for a in args],
@@ -33,6 +48,7 @@ def _run(command: str, source: Path, args: list[int], timeout: float) -> bytes:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=timeout,
+                env=env,
                 check=False,
             )
         except subprocess.TimeoutExpired:
@@ -57,6 +73,7 @@ def extract_pages(source: Path, settings: Settings) -> tuple[int, dict[int, str]
         source,
         [settings.max_pdf_pages, settings.max_document_chars],
         settings.pdf_timeout_seconds,
+        settings.tessdata,
     )
     data = json.loads(raw)
     return int(data["page_count"]), dict(enumerate(data["pages"], start=1))
