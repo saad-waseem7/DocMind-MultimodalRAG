@@ -9,6 +9,7 @@ Results go to a file because MuPDF may print warnings on stdout.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 from pathlib import Path
@@ -19,12 +20,13 @@ MEMORY_LIMIT_BYTES = 3 * 1024**3
 
 
 def _limit_memory() -> None:
-    try:
-        import resource
+    if sys.platform == "win32":
+        return  # No RLIMIT_AS on Windows; the parent's timeout still applies.
+    import resource
 
+    # Some macOS setups refuse; the parent's timeout still applies.
+    with contextlib.suppress(OSError, ValueError):
         resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT_BYTES, MEMORY_LIMIT_BYTES))
-    except (ImportError, OSError, ValueError):
-        pass  # Not available on Windows or some macOS setups; the timeout still applies.
 
 
 def _fail(output: Path, code: str) -> None:
