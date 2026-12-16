@@ -28,6 +28,8 @@ def test_browser_workspace(settings: Settings, tmp_path: Path) -> None:
     pdf.write_bytes(
         make_pdf("Chapter One\nA walk along the river.", "The orchard blooms in spring.")
     )
+    locked = tmp_path / "protected.pdf"
+    locked.write_bytes(make_pdf("Readable after unlock", password="sample password"))
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         url = f"http://127.0.0.1:{listener.getsockname()[1]}"
@@ -44,7 +46,9 @@ def test_browser_workspace(settings: Settings, tmp_path: Path) -> None:
             while not server.started and thread.is_alive() and time.monotonic() < deadline:
                 time.sleep(0.05)
             assert server.started
-            subprocess.run([node, str(script), url, str(pdf)], timeout=180, check=True)
+            subprocess.run(
+                [node, str(script), url, str(pdf), str(locked)], timeout=180, check=True
+            )
             assert len(model.calls) == 2
             assert "orchard" in str(model.calls[0][-1].content)
             assert "Chapter One" in model.last_user

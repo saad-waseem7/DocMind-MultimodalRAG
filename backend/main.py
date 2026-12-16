@@ -94,7 +94,8 @@ def save_upload(source: BinaryIO, directory: Path, limit: int) -> Path:
                     "This file is a Git LFS placeholder. In the repository, run "
                     "git lfs pull, then select the downloaded PDF again.",
                 )
-            if not chunk.lstrip().startswith(b"%PDF-"):
+            # Some exporters prepend a UTF-8 byte order mark.
+            if not chunk.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"%PDF-"):
                 raise AppError(
                     415,
                     "This file has no PDF header. Check the download or export it as PDF.",
@@ -162,6 +163,7 @@ def create_app(
             "term": "Search for 1 to 120 characters.",
             "message": "Enter a question of 1 to 4000 characters.",
             "book_type": "Choose a supported workspace.",
+            "password": "Check the PDF password (up to 256 characters).",
         }
         problems = hints.get(
             str(field_name[0]) if field_name else "", "Check the file and request fields."
@@ -189,6 +191,7 @@ def create_app(
         return {
             "llm_configured": service(request).llm.available,
             "local_ocr": bool(settings.tessdata),
+            "ocr_language": settings.ocr_language,
             "max_upload_bytes": settings.max_upload_bytes,
             "max_manga_pages": settings.max_manga_pages,
             "max_pdf_pages": settings.max_pdf_pages,
@@ -229,12 +232,16 @@ def create_app(
         file: Annotated[UploadFile, File()],
         book_type: Annotated[BookType, Form()] = "coding",
         expected: Annotated[str | None, Form(pattern="^(empty|[a-f0-9]{32})$")] = None,
+        password: Annotated[str, Form(max_length=256)] = "",
+        force_ocr: Annotated[bool, Form()] = False,
     ) -> dict[str, object]:
         rag = service(request)
         name = display_name(file.filename)
         path = save_upload(file.file, rag.store.temp_dir, settings.max_upload_bytes)
         try:
-            result = rag.ingest(book_type, path, name, expected)
+            result = rag.ingest(
+                book_type, path, name, expected, password=password, force_ocr=force_ocr
+            )
         finally:
             path.unlink(missing_ok=True)
         return {

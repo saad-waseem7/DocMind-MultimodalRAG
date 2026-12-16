@@ -15,13 +15,13 @@ test -f backend/.env || cp backend/.env.example backend/.env
 chmod 600 backend/.env
 ```
 
-The npm install step copies the pinned browser assets into `frontend/vendor/`. Repeat it after frontend dependency changes. No Node server runs during use. If you want English OCR for image-only textbook and novel pages, install the optional language data into the active virtual environment.
+The npm install step copies the pinned browser assets into `frontend/vendor/`. Repeat it after frontend dependency changes. No Node server runs during use. For English scans and mixed PDFs, install the OCR language data into the active virtual environment. Skip this step if you only need selectable text or already have the system language pack.
 
 ```sh
 sh scripts/setup-ocr.sh
 ```
 
-The helper downloads and extracts Ubuntu's English Tesseract data without sudo. Alternatively set `TESSDATA_PREFIX` to an existing directory containing `eng.traineddata`. Restart after configuration changes. For Gemini answers, explanations, summaries and manga uploads, set `GEMINI_API_KEY` in `backend/.env`. A key from [Google AI Studio](https://aistudio.google.com/apikey) is sufficient for configuration. Model access, quotas and billing depend on your account. Keep this file private.
+The helper downloads and extracts Ubuntu's English Tesseract data without sudo. DocMind checks the virtual environment and standard Ubuntu Tesseract 5 directories automatically. For other languages, install the corresponding Tesseract data files together and set `TESSDATA_PREFIX` to their directory. Set `OCR_LANGUAGE` to the installed codes, for example `eng+fra` for English and French. This setting applies to local OCR. Text extraction already supports Unicode. Restart after configuration changes. For Gemini answers, explanations, summaries and manga uploads, set `GEMINI_API_KEY` in `backend/.env`. A key from [Google AI Studio](https://aistudio.google.com/apikey) is sufficient for configuration. Model access, quotas and billing depend on your account. Keep this file private.
 
 ```sh
 . .venv/bin/activate
@@ -55,7 +55,9 @@ and one simulated Gemini transcription for the comic.
 ## Working with PDFs
 
 - Choose a PDF or drop it onto the library. Pick a workspace and confirm any replacement. Check the processed page count in **Manage**. Failed indexing leaves the previous file active. The sample PDFs in this repository require Git LFS to materialize.
-- **Textbook** and **Novel** read the PDF text layer. With the optional language pack, image pages with no extracted text also get local OCR. A partly scanned page that already has text may have missing content. Long scans can exceed the parser time limit.
+- **Textbook** and **Novel** accept general-purpose PDFs. Both index selectable text locally. With OCR enabled, **Automatic** also reads image-only pages, outlined text on otherwise empty pages, and large scans with short headers or footers. It keeps dense text pages intact. Use **OCR every page** if a scan has a broken text layer or important text inside figures. This option is slower and may introduce recognition errors. Neither mode interprets artwork.
+- For a protected PDF, enter its opening password in the upload dialog. DocMind passes it to the local PDF worker through a pipe and does not save it. Extracted text and the index persist **without PDF password protection**. Only upload material appropriate for your workspace.
+- **Limits and recovery.** The defaults are 150 MiB, 2,000 pages and 5 million extracted characters. Scans run in batches of up to eight OCR pages with a timeout per worker and a total extraction deadline when OCR is enabled. Split files that exceed those limits. The parser can repair some damaged PDFs. For unreadable files, try exporting a fresh searchable PDF. Blank pages retain their page numbers. A document with no readable text cannot be indexed. Review warnings and check critical passages visually, especially for handwriting, tables, sideways scans and multi-column layouts.
 - **Manga & comics** renders page images and sends them to Gemini to transcribe dialogue and narration. The default cap is 60 pages. Artwork is not indexed. Uploading manga can incur many calls. Warnings identify skipped and failed pages. A rejected key or model, more than 20% failed pages or three consecutive provider outages stop processing.
 - Use **Read & search** to inspect extracted text, step through pages or search literally. Search returns one snippet per page for up to 50 pages. Page numbers are 1-based PDF viewer positions. Line numbers count extracted lines after trimming outer whitespace. The app does not render the original PDF layout.
 - Ask `page 2` or `page 3 line 4` for a local quote. Ask `explain page 3` for a quote and AI explanation. The parser recognizes up to five explicit page references, using English cues. Page ranges and ordinal wording are unreliable.
@@ -75,6 +77,7 @@ Shell environment values take precedence over `backend/.env`. A relative `DATA_D
 | HOST, PORT | 127.0.0.1, 8000 |
 | APP_AUTH_TOKEN, ALLOWED_HOSTS, ALLOWED_ORIGINS | unset, loopback hosts always allowed |
 | MAX_UPLOAD_MB, MAX_PDF_PAGES, MAX_DOCUMENT_CHARS | 150, 2000, 5000000 |
+| OCR_LANGUAGE, OCR_TIMEOUT_SECONDS | eng, 1800 |
 | PDF_TIMEOUT_SECONDS, MAX_MANGA_PAGES, MANGA_TIMEOUT_SECONDS | 120, 60, 900 |
 | MANGA_PAGE_DELAY_SECONDS | 1.5 |
 | LLM_TIMEOUT_SECONDS, LLM_MAX_ATTEMPTS, LLM_MAX_CONCURRENCY | 90, 4, 4 |
@@ -89,7 +92,7 @@ Requests use same-origin JSON except multipart uploads. Maximum chat JSON is 2 M
 | GET /api/health | Readiness after startup and whether Gemini is configured |
 | GET /api/settings | Safe capabilities and upload limits |
 | GET /api/documents | Current IDs, display names, sizes, page counts and warnings |
-| POST /api/upload | Multipart file, book_type and optional expected current ID or empty |
+| POST /api/upload | Multipart file, book_type, optional expected current ID or empty, password and force_ocr (Textbook/Novel) |
 | GET /api/progress/{mode} | Current parsing, dialogue or indexing stage |
 | POST /api/chat | message, book_type, document_id and optional history. History requires the ID |
 | GET /api/documents/{mode}/{id}/pages/{n} | Extracted page or null for an unprocessed page |
@@ -136,4 +139,4 @@ npm test
 npm audit
 ```
 
-The default suite uses generated PDFs, temporary stores, fake embeddings and Gemini responses. A Google SDK request-shape test intercepts generation. The real-embedding tests require the model download. The OCR test requires the optional English data. The browser test requires Google Chrome and npm ci. It uses real CPU embeddings and mocked generation. No tests send a Gemini request. Check the reviewed exceptions in the audit script. Neither the tests nor the audit establish answer quality or provider availability.
+The default suite uses generated PDFs, temporary stores, fake embeddings and Gemini responses. A Google SDK request-shape test intercepts generation. The real-embedding tests require the model download. The OCR tests require the optional English data. The browser test requires Google Chrome and npm ci. It uses real CPU embeddings and mocked generation. No tests send a Gemini request. Check the reviewed exceptions in the audit script. Neither the tests nor the audit establish answer quality or provider availability.

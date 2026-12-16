@@ -57,7 +57,7 @@ async function load(handler = () => reply({})) {
     const path = new URL(url).pathname;
     if (path === '/api/documents') return reply({ coding: doc('a'), novel: doc('b'), manga: doc('c') });
     if (path === '/api/settings')
-      return reply({ llm_configured: true, max_upload_bytes: 1048576, max_pdf_pages: 100 });
+      return reply({ llm_configured: true, local_ocr: true, ocr_language: 'eng', max_upload_bytes: 1048576, max_pdf_pages: 100 });
     calls.push({ path, options });
     const response = await handler(path, options, calls.length);
     if (path === '/api/upload' && response.ok)
@@ -340,4 +340,38 @@ test('drafts are private to each workspace and successful replacement removes ol
   assert.doesNotMatch(app.$('#chat-box').textContent, /old question|old answer/);
   await app.send('new question');
   assert.equal(app.body(2).document_id, 'd'.repeat(32));
+});
+
+test('password and OCR choices are limited to the selected upload', async () => {
+  const app = await load(() => reply({ message: 'Ready' }));
+  const file = new app.window.File(['sample'], 'mixed.PDF');
+  const drop = () => app.$('#drop-zone').ondrop({ preventDefault() {}, dataTransfer: { files: [file] } });
+  drop();
+  const picker = app.$('[aria-label="Workspace"]');
+  const ocr = app.$('[aria-label="Text recognition"]');
+  const password = app.$('[aria-label="PDF password"]');
+  assert.equal(password.type, 'password');
+  password.value = 'only this file';
+  ocr.value = 'all';
+  picker.value = 'manga';
+  picker.onchange();
+  assert.equal(ocr.hidden, true);
+  picker.value = 'novel';
+  picker.onchange();
+  assert.equal(ocr.hidden, false);
+  app.$('#options .primary').click();
+  await tick();
+  assert.equal(password.value, '');
+  const form = app.calls[0].options.body;
+  assert.equal(form.get('password'), 'only this file');
+  assert.equal(form.get('force_ocr'), 'true');
+  assert.equal(form.get('expected'), 'b'.repeat(32));
+  await app.upload();
+  assert.equal(app.calls[1].options.body.has('password'), false);
+  assert.equal(app.calls[1].options.body.has('force_ocr'), false);
+  drop();
+  const cancelled = app.$('[aria-label="PDF password"]');
+  cancelled.value = 'cancelled';
+  app.$('#panel').close();
+  assert.equal(cancelled.value, '');
 });

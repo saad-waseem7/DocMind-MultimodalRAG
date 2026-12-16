@@ -2,7 +2,7 @@
 import { chromium } from 'playwright-core';
 import assert from 'node:assert/strict';
 
-const [url, pdf] = process.argv.slice(2);
+const [url, pdf, locked] = process.argv.slice(2);
 assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
 const browser = await chromium.launch({ channel: 'chrome', headless: true });
 try {
@@ -29,7 +29,7 @@ try {
   assert.equal(await page.getAttribute('html', 'data-theme'), 'dark');
   await page.setViewportSize({ width: 1366, height: 860 });
   await page.setInputFiles('#pdf-upload', pdf);
-  await page.selectOption('#options select', 'coding');
+  await page.getByLabel('Workspace', { exact: true }).selectOption('coding');
   await page.click('#options .primary');
   await page.waitForSelector('#workspace', { timeout: 90000 });
   await page.fill('#chat-input', 'When does the orchard bloom?');
@@ -58,6 +58,16 @@ try {
   await page.click('#send-btn');
   await page.waitForSelector('code');
   assert.match(await page.textContent('code'), /Chapter One/);
+  await page.setInputFiles('#pdf-upload', locked);
+  await page.getByLabel('Workspace', { exact: true }).selectOption('coding');
+  await page.getByLabel('PDF password').fill('sample password');
+  await page.click('#options .primary');
+  await page.waitForFunction(() => document.querySelector('#success-text').innerText.includes('protected.pdf'));
+  assert.equal(await page.inputValue('#options input'), '');
+  await page.fill('#chat-input', 'page 1');
+  await page.click('#send-btn');
+  await page.waitForSelector('code');
+  assert.match(await page.textContent('code'), /Readable after unlock/);
   await page.click('#manage');
   await page.click('.danger');
   await page.click('.danger');

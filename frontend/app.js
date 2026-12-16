@@ -243,7 +243,9 @@ $('settings').onclick = () => {
         settings.llm_configured
           ? 'Gemini key configured. Requests may use billable quota.'
           : 'Gemini unavailable. Page lookup and search work locally.',
-        settings.local_ocr ? 'Local English OCR enabled for scans.' : 'Local scan OCR disabled.',
+        settings.local_ocr
+          ? 'Local scan OCR enabled (' + settings.ocr_language + ').'
+          : 'Local scan OCR disabled.',
         'Text embeddings run on your CPU. Questions, relevant text and manga images go to Gemini. Chat stays in this tab until you clear it or reload.',
       ].join(' '),
     ),
@@ -572,18 +574,34 @@ function prepare(file, mode) {
   const picker = element('select');
   picker.setAttribute('aria-label', 'Workspace');
   for (const key of Object.keys(names)) picker.add(new Option(names[key], key));
-  picker.value = mode || Object.keys(names).find((key) => !modes[key].doc) || 'coding';
+  picker.value = mode || ['coding', 'novel'].find((key) => !modes[key].doc) || 'coding';
+  const password = element('input');
+  password.type = 'password';
+  password.placeholder = 'PDF password (if required)';
+  password.setAttribute('aria-label', 'PDF password');
+  password.autocomplete = 'off';
+  password.maxLength = 256;
+  const privacy = element('p', '', 'Extracted text is saved locally without the PDF password.');
+  privacy.hidden = true;
+  password.oninput = () => { privacy.hidden = !password.value; };
+  panel.addEventListener('close', () => { password.value = ''; }, { once: true });
+  const ocr = element('select');
+  ocr.setAttribute('aria-label', 'Text recognition');
+  ocr.add(new Option('Automatic · text and scans', 'auto'));
+  ocr.add(new Option('OCR every page · slower', 'all'));
   const warning = element('p');
   const submit = button(
     'Upload',
     () => {
+      const secret = password.value;
+      password.value = '';
       panel.close();
       if (modes[picker.value].doc?.document_id !== shownVersion) {
         notice('Workspace changed. Choose the file again to review replacement.');
         return;
       }
       setMode(picker.value);
-      uploadFile(file, picker.value);
+      uploadFile(file, picker.value, secret, !ocr.hidden && ocr.value === 'all');
     },
     'primary',
   );
@@ -592,20 +610,27 @@ function prepare(file, mode) {
     const state = modes[picker.value];
     shownVersion = state.doc?.document_id;
     const manga = picker.value === 'manga';
+    ocr.hidden = manga || !settings.local_ocr;
     const info = manga
       ? settings.llm_configured
         ? 'Gemini will receive up to ' +
           settings.max_manga_pages +
           ' page images for dialogue OCR. This can use billable quota.'
         : 'Manga OCR requires Gemini.'
-      : 'Text is indexed locally on your CPU.';
+      : settings.local_ocr
+        ? 'Local OCR (' + settings.ocr_language + ') reads scans. For garbled text, try OCR on every page.'
+        : 'Selectable text only. Enable local OCR for scans.';
     warning.textContent =
       info + (state.doc ? ' This replaces ' + state.doc.filename + ' and clears its chat.' : '');
     submit.textContent = state.doc ? 'Replace PDF' : 'Upload PDF';
     submit.disabled = state.uploading || (manga && !settings.llm_configured);
   };
   picker.onchange();
-  dialog('Choose a workspace', element('strong', 'selected-file', file.name), picker, warning, submit);
+  dialog(
+    'Choose a workspace',
+    element('strong', 'selected-file', file.name),
+    picker, ocr, password, privacy, warning, submit,
+  );
 }
 fileInput.onchange = () => {
   const [file] = fileInput.files;
@@ -623,13 +648,15 @@ dropZone.ondrop = (e) => {
   if (e.dataTransfer.files.length !== 1) return notice('Drop one PDF at a time.');
   prepare(e.dataTransfer.files[0], null);
 };
-async function uploadFile(file, mode) {
+async function uploadFile(file, mode, password, forceOCR) {
   const state = modes[mode];
   if (state.uploading) return;
   revision++;
   const form = new FormData();
   form.append('file', file);
   form.append('book_type', mode);
+  if (password) form.append('password', password);
+  if (forceOCR) form.append('force_ocr', 'true');
   form.append('expected', state.doc?.document_id || 'empty');
   state.uploading = true;
   state.progress = 'Uploading ' + file.name + '…';

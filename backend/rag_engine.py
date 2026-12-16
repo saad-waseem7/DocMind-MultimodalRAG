@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Protocol
 
@@ -148,7 +149,14 @@ class RagService:
 
     # ----- ingestion ---------------------------------------------------------
     def ingest(
-        self, mode: BookType, path: Path, filename: str, expected: str | None = None
+        self,
+        mode: BookType,
+        path: Path,
+        filename: str,
+        expected: str | None = None,
+        *,
+        password: str = "",
+        force_ocr: bool = False,
     ) -> IngestResult:
         lock = self._ingest_locks[mode]
         if not lock.acquire(blocking=False):
@@ -161,11 +169,39 @@ class RagService:
             def indexing(done: int, total: int) -> None:
                 self.progress[mode] = f"Indexing passages · {done:,} of {total:,} complete"
 
+            def reading(done: int, total: int) -> None:
+                self.progress[mode] = (
+                    f"Reading PDF with local OCR · {done:,} of {total:,} pages"
+                )
+
             if mode == "manga":
-                page_count, pages = self._ocr(path, warnings)
+                if force_ocr:
+                    raise AppError(422, "Choose Textbook or Novel for local OCR.")
+                page_count, pages = self._ocr(path, warnings, password)
+                extraction = "dialogue"
             else:
-                page_count, pages = pdf_extract.extract_pages(path, self.settings)
+                result = pdf_extract.read_pdf(
+                    path,
+                    self.settings,
+                    password=password,
+                    force_ocr=force_ocr,
+                    progress=reading,
+                )
+                pages = result.pages
+                page_count = len(pages)
+                warnings.extend(result.warnings)
+                extraction = "text+ocr" if result.ocr_pages else "text"
                 empty = sum(not text.strip() for text in pages.values())
+                if empty == page_count:
+                    if result.ocr_pages:
+                        hint = "Check the scan quality and OCR language."
+                    elif not self.settings.tessdata:
+                        hint = "For scans, enable local OCR or upload a searchable PDF."
+                    else:
+                        hint = (
+                            "Check that the PDF has visible text, or try OCR on every page."
+                        )
+                    raise AppError(422, "No readable text was found. " + hint)
                 if empty:
                     warnings.append(f"{empty} of {page_count} pages have no readable text.")
             if sum(map(len, pages.values())) > self.settings.max_document_chars:
@@ -181,9 +217,7 @@ class RagService:
                 progress=indexing,
                 byte_count=path.stat().st_size,
                 warnings=warnings,
-                extraction="dialogue"
-                if mode == "manga"
-                else ("text+ocr" if self.settings.tessdata else "text"),
+                extraction=extraction,
             )
         finally:
             self.progress[mode] = ""
@@ -191,9 +225,14 @@ class RagService:
         message = f"{filename} is ready."
         return IngestResult(info, " ".join([message, *warnings]), warnings)
 
-    def _ocr(self, path: Path, warnings: list[str]) -> tuple[int, dict[int, str]]:
+    def _ocr(
+        self, path: Path, warnings: list[str], password: str
+    ) -> tuple[int, dict[int, str]]:
         self.llm.require()
-        page_count = pdf_extract.inspect_pdf(path, self.settings)
+        page_count = pdf_extract.inspect_pdf(path, self.settings, password)
+        render = pdf_extract.render_page
+        if password:
+            render = partial(render, password=password)
         limit = min(page_count, self.settings.max_manga_pages)
         deadline = self._clock() + self.settings.manga_timeout_seconds
         pages = {number: "" for number in range(1, limit + 1)}
@@ -213,7 +252,7 @@ class RagService:
             if number > 1:
                 self._sleep(self.settings.manga_page_delay_seconds)
             try:
-                image = pdf_extract.render_page(path, number - 1, self.settings)
+                image = render(path, number - 1, self.settings)
                 text = self.llm.generate(
                     prompt.system,
                     [
