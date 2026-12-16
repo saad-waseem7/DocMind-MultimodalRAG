@@ -72,8 +72,8 @@ def test_protected_document_never_skips_authentication(client: TestClient) -> No
 
 def test_reuse_does_not_repeat_paid_calls(client: TestClient, model: FakeModel) -> None:
     pdf = make_pdf("")
-    first = upload(client, pdf, "manga").json()
-    second = upload(client, pdf, "manga").json()
+    first = upload(client, pdf, "manga", manga_engine="gemini").json()
+    second = upload(client, pdf, "manga", manga_engine="gemini").json()
     assert second["reused"] and first["document_id"] == second["document_id"]
     assert len(model.calls) == 1
 

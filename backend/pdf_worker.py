@@ -98,14 +98,98 @@ def _recognize(page: pymupdf.Page, full: bool, tessdata: str) -> str:
     return text
 
 
+def _comic_text(page: pymupdf.Page, tessdata: str) -> str:
+    """Remove panel lines and shading before reading dark lettering on light paper."""
+    import cv2 as cv
+    import numpy as np
+
+    cv.setNumThreads(1)
+    zoom = min(3.0, 2200 / max(page.rect.width, page.rect.height, 1.0))
+    image = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csGRAY)
+    source = np.frombuffer(image.samples_mv, dtype=np.uint8).reshape(
+        image.height, image.width
+    )
+    _, ink = cv.threshold(source, 158, 255, cv.THRESH_BINARY_INV)
+    _, labels, stats, _ = cv.connectedComponentsWithStats(ink)
+    x, y, w, h, area = stats.T
+    # Candidate glyphs at the normalized resolution. Exclude specks, frame
+    # borders, and large connected regions of illustration.
+    valid = (
+        (w >= 2)
+        & (w <= 125)
+        & (h >= 5)
+        & (h <= 64)
+        & (area >= 12)
+        & (area <= 2200)
+        & (w < 6 * h)
+        & (h < 10 * w)
+    )
+    valid[0] = False
+    letters = valid[labels].astype(np.uint8)
+    # Keep clusters of nearby glyphs, discarding isolated marks in the art.
+    groups = cv.dilate(letters, cv.getStructuringElement(cv.MORPH_RECT, (17, 4)))
+    count, regions, bounds, _ = cv.connectedComponentsWithStats(groups)
+    counts = np.bincount(regions[y[valid], x[valid]], minlength=count)
+    keep = (
+        (counts >= 2) & (bounds[:, 2] >= 26) & (bounds[:, 3] < 78) & (bounds[:, 2] < 1100)
+    )
+    keep[0] = False
+    cleaned = np.where((letters == 1) & keep[regions], source, 255).astype(np.uint8)
+    # Pack nearby lines together to avoid interleaving separate speech bubbles.
+    blocks = cv.dilate(
+        (cleaned < 180).astype(np.uint8), cv.getStructuringElement(cv.MORPH_RECT, (16, 16))
+    )
+    _, _, boxes, _ = cv.connectedComponentsWithStats(blocks)
+    crops = []
+    height = 30
+    for left, top, width, high, size in boxes[1:].tolist():
+        if not (42 <= width <= 1200 and 26 <= high <= 1200 and size >= 900):
+            continue
+        crop = cleaned[top : top + high, left : left + width]
+        if (crop < 180).sum() < max(130, size * 0.055):
+            continue
+        height += high + 24
+        if height > 8000:
+            break
+        crops.append((top, left, crop))
+    if not crops:
+        # Large captions can fall outside the dialogue-size filter.
+        return _recognize(page, True, tessdata)
+    width = max(item[2].shape[1] for item in crops) + 50
+    sheet = np.full((height, width), 255, np.uint8)
+    row = 15
+    for _, _, crop in sorted(crops, key=lambda item: (item[0] // 110, -item[1])):
+        high, wide = crop.shape
+        sheet[row : row + high, 20 : 20 + wide] = crop
+        row += high + 24
+    rgb = cv.cvtColor(sheet, cv.COLOR_GRAY2RGB)
+    pix = pymupdf.Pixmap(pymupdf.csRGB, width, height, rgb.tobytes(), False)
+    pix.set_dpi(190, 190)
+    data = pix.pdfocr_tobytes(
+        tessdata=tessdata, language=os.environ["OCR_LANGUAGE"], compress=False
+    )
+    with pymupdf.open(stream=data) as ocr:
+        return str(ocr[0].get_text()).strip()
+
+
 def _extract(
-    document: pymupdf.Document, output: Path, max_chars: int, start: int, force: int
+    document: pymupdf.Document,
+    output: Path,
+    max_chars: int,
+    start: int,
+    force: int,
+    comic_batch: int = 0,
 ) -> None:
     pages: list[str] = []
     failed: list[int] = []
     total = attempted = skipped = 0
     tessdata = os.getenv("TESSDATA_PREFIX")
-    for index in range(start, document.page_count):
+    end = (
+        min(start + comic_batch, document.page_count)
+        if comic_batch
+        else document.page_count
+    )
+    for index in range(start, end):
         raw = ""
         try:
             page = document[index]
@@ -118,13 +202,19 @@ def _extract(
                 if tessdata:
                     attempted += 1
                     full = bool(force or not raw or _damaged(raw))
-                    recognized = _recognize(page, full, tessdata)
+                    if comic_batch:
+                        dialogue = _comic_text(page, tessdata)
+                        recognized = dialogue if full else (raw + "\n" + dialogue).strip()
+                    else:
+                        recognized = _recognize(page, full, tessdata)
                     if recognized:
                         raw = recognized
                     elif raw:
                         failed.append(index + 1)
                 else:
                     skipped += 1
+        except ImportError:
+            _fail(output, "ocr_install")
         except Exception:
             # Treat a page-local parser/OCR error as incomplete coverage. Retain
             # native text if available and keep all subsequent page IDs stable.
@@ -134,7 +224,7 @@ def _extract(
         if total > max_chars:
             _fail(output, "too_much_text")
         pages.append(text)
-        if attempted >= OCR_BATCH:
+        if not comic_batch and attempted >= OCR_BATCH:
             break
     output.write_text(
         json.dumps(
@@ -166,12 +256,19 @@ def main(argv: list[str]) -> None:
         if page_count < 1:
             _fail(output, "empty")
 
-        if command in ("inspect", "extract") and page_count > int(argv[3]):
+        if command in ("inspect", "extract", "comic") and page_count > int(argv[3]):
             _fail(output, "too_many_pages")
         if command == "inspect":
             output.write_text(json.dumps({"page_count": page_count}), encoding="utf-8")
-        elif command == "extract":
-            _extract(document, output, int(argv[4]), int(argv[5]), int(argv[6]))
+        elif command in ("extract", "comic"):
+            _extract(
+                document,
+                output,
+                int(argv[4]),
+                int(argv[5]),
+                int(argv[6]),
+                int(argv[7]) if command == "comic" else 0,
+            )
         elif command == "render":
             index, max_px = int(argv[3]), int(argv[4])
             page = document[index]

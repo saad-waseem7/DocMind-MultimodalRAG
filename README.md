@@ -15,13 +15,13 @@ test -f backend/.env || cp backend/.env.example backend/.env
 chmod 600 backend/.env
 ```
 
-The npm install step copies the pinned browser assets into `frontend/vendor/`. Repeat it after frontend dependency changes. No Node server runs during use. For English scans and mixed PDFs, install the OCR language data into the active virtual environment. Skip this step if you only need selectable text or already have the system language pack.
+The npm install step copies the pinned browser assets into `frontend/vendor/`. Repeat it after frontend dependency changes. No Node server runs during use. For English scans, mixed PDFs and comics, install the OCR language data into the active virtual environment. Skip this step if you only need selectable text or already have the system language pack.
 
 ```sh
 sh scripts/setup-ocr.sh
 ```
 
-The helper downloads and extracts Ubuntu's English Tesseract data without sudo. DocMind checks the virtual environment and standard Ubuntu Tesseract 5 directories automatically. For other languages, install the corresponding Tesseract data files together and set `TESSDATA_PREFIX` to their directory. Set `OCR_LANGUAGE` to the installed codes, for example `eng+fra` for English and French. This setting applies to local OCR. Text extraction already supports Unicode. Restart after configuration changes. For Gemini answers, explanations, summaries and manga uploads, set `GEMINI_API_KEY` in `backend/.env`. A key from [Google AI Studio](https://aistudio.google.com/apikey) is sufficient for configuration. Model access, quotas and billing depend on your account. Keep this file private.
+The helper downloads and extracts Ubuntu's English Tesseract data without sudo. DocMind checks the virtual environment and standard Ubuntu Tesseract 5 directories automatically. For other languages, install the corresponding Tesseract data files together and set `TESSDATA_PREFIX` to their directory. Set `OCR_LANGUAGE` to the installed codes, for example `eng+fra` for English and French. This setting applies to local OCR. Text extraction already supports Unicode. Restart after configuration changes. For Gemini answers, explanations, summaries and optional Gemini comic transcription, set `GEMINI_API_KEY` in `backend/.env`. A key from [Google AI Studio](https://aistudio.google.com/apikey) is sufficient for configuration. Model access, quotas and billing depend on your account. Keep this file private.
 
 ```sh
 . .venv/bin/activate
@@ -68,7 +68,8 @@ and one simulated Gemini transcription for the comic.
 - **Textbook** and **Novel** accept general-purpose PDFs. Both index selectable text locally. With OCR enabled, **Automatic** also reads image-only pages, outlined text on otherwise empty pages, and large scans with short headers or footers. It keeps dense text pages intact. Use **OCR every page** if a scan has a broken text layer or important text inside figures. This option is slower and may introduce recognition errors. Neither mode interprets artwork.
 - For a protected PDF, enter its opening password in the upload dialog. DocMind passes it to the local PDF worker through a pipe and does not save it. Extracted text and the index persist **without PDF password protection**. Only upload material appropriate for your workspace.
 - **Limits and recovery.** The defaults are 150 MiB, 2,000 pages and 5 million extracted characters. Scans run in batches of up to eight OCR pages with a timeout per worker and a total extraction deadline when OCR is enabled. Split files that exceed those limits. The parser can repair some damaged PDFs. For unreadable files, try exporting a fresh searchable PDF. Blank pages retain their page numbers. A document with no readable text cannot be indexed. Review warnings and check critical passages visually, especially for handwriting, tables, sideways scans and multi-column layouts.
-- **Manga & comics** renders page images and sends them to Gemini to transcribe dialogue and narration. The default cap is 60 pages. Artwork is not indexed. Uploading manga can incur many calls. Warnings identify skipped and failed pages. A rejected key or model, more than 20% failed pages or three consecutive provider outages stop processing.
+- **Manga & comics** uses fast local OCR by default. Install the current `requirements.txt` (including headless OpenCV) and OCR language data for scanned comics. Two isolated workers read batches of eight pages in parallel. DocMind keeps selectable text and filters artwork around dark lettering on light backgrounds before OCR. The normal PDF limits apply. No Gemini key is needed. Check the result against the PDF, especially for stylized letters, light text on dark panels and reading order. The local layout favors right-to-left speech bubbles at similar heights.
+- **Gemini dialogue** is an explicit alternative on each comic upload when a key is configured. It sends one page image at a time to Gemini and may incur charges. The default limit is 60 pages. `MAX_MANGA_PAGES`, `MANGA_PAGE_DELAY_SECONDS` and `MANGA_TIMEOUT_SECONDS` apply only to this option. Warnings identify skipped and failed pages. A rejected key or model, more than 20% failed pages or three consecutive provider outages stop processing.
 - Use **Read & search** to inspect extracted text, step through pages or search literally. Search returns one snippet per page for up to 50 pages. Page numbers are 1-based PDF viewer positions. Line numbers count extracted lines after trimming outer whitespace. The app does not render the original PDF layout.
 - Ask `page 2` or `page 3 line 4` for a local quote. Ask `explain page 3` for a quote and AI explanation. The parser recognizes up to five explicit page references, using English cues. Page ranges and ordinal wording are unreliable.
 - General questions combine semantic passages with literal terms and quoted phrases. Follow-ups can use the preceding question. **Cited pages** are model markers checked against supplied page numbers. **Context pages** show the retrieved or quoted pages when there are no checked markers. Neither guarantees factual correctness. Select a page number to verify it.
@@ -103,7 +104,7 @@ Requests use same-origin JSON except multipart uploads. Maximum chat JSON is 2 M
 | GET /api/health | Readiness after startup and whether Gemini is configured |
 | GET /api/settings | Safe capabilities and upload limits |
 | GET /api/documents | Current IDs, display names, sizes, page counts and warnings |
-| POST /api/upload | Multipart file, book_type, optional expected current ID or empty, password and force_ocr (Textbook/Novel). Returns reused when the active index is retained |
+| POST /api/upload | Multipart file, book_type, optional expected current ID or empty, password, force_ocr (Textbook/Novel) and manga_engine (local by default or gemini for Manga). Returns reused when the active index is retained |
 | GET /api/progress/{mode} | Current stage plus done and total counts when available |
 | POST /api/chat | message, book_type, document_id and optional history. History requires the ID |
 | GET /api/documents/{mode}/{id}/pages/{n} | Extracted page or null for an unprocessed page |
@@ -118,7 +119,7 @@ This is a personal, single-process app. Anyone with access to the instance can r
 
 Do not expose Uvicorn or Chroma directly to the internet. Non-loopback binding requires authentication. For a private TLS proxy preserve the Host header, configure `ALLOWED_HOSTS` and `ALLOWED_ORIGINS` for the actual hostname and HTTPS origin, limit requests at the proxy and disable forwarded-header trust in Uvicorn. Use a separate instance and data directory per user. Same-origin browser scripts and styles are served locally. Foreign write origins are blocked unless explicitly allowed. There is no CORS grant.
 
-Questions, recent history, selected passages, summary sections and manga page images may go to Google. The server stores extracted text and vectors unencrypted. Do not upload secrets. The worker has a timeout and a Linux memory ceiling. It is not a security sandbox. See [engineering review](docs/engineering-review.md) for residual risks and the isolation model.
+Questions, recent history, selected passages and summary sections may go to Google. Comic images go to Google only if you select Gemini dialogue. The server stores extracted text and vectors unencrypted. Do not upload secrets. The worker has a timeout and a Linux memory ceiling. It is not a security sandbox. See [engineering review](docs/engineering-review.md) for residual risks and the isolation model.
 
 ### Optional local Docker setup
 

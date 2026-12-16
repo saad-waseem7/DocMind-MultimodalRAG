@@ -29,7 +29,7 @@ function reply(body, status = 200) {
   return { ok: status < 400, status, json: async () => body };
 }
 
-async function load(handler = () => reply({})) {
+async function load(handler = () => reply({}), settings = {}) {
   const dom = new JSDOM(html, {
     url: 'http://localhost:8000/',
     runScripts: 'outside-only',
@@ -57,7 +57,7 @@ async function load(handler = () => reply({})) {
     const path = new URL(url).pathname;
     if (path === '/api/documents') return reply({ coding: doc('a'), novel: doc('b'), manga: doc('c') });
     if (path === '/api/settings')
-      return reply({ llm_configured: true, local_ocr: true, ocr_language: 'eng', max_upload_bytes: 1048576, max_pdf_pages: 100 });
+      return reply({ llm_configured: true, local_ocr: true, ocr_language: 'eng', max_upload_bytes: 1048576, max_pdf_pages: 100, max_manga_pages: 60, ...settings });
     calls.push({ path, options });
     const response = await handler(path, options, calls.length);
     if (path === '/api/upload' && response.ok)
@@ -421,4 +421,37 @@ test('progress counts update the bar and late responses cannot replace a new upl
   await late;
   assert.ok(app.$('#upload-status').classList.contains('hidden'));
   assert.doesNotMatch(app.$('#upload-status').textContent, /Outdated/);
+});
+
+test('comic uploads default to local even when Gemini is available', async () => {
+  for (const configured of [false, true]) {
+    const app = await load(() => reply({ message: 'Ready' }), { llm_configured: configured });
+    const open = () => {
+      const file = new app.window.File(['sample'], 'comic.pdf');
+      app.$('#drop-zone').ondrop({ preventDefault() {}, dataTransfer: { files: [file] } });
+      const workspace = app.$('[aria-label="Workspace"]');
+      workspace.value = 'manga';
+      workspace.onchange();
+      return app.$('[aria-label="Comic processing"]');
+    };
+    const engine = open();
+    assert.equal(engine.hidden, false);
+    assert.equal(engine.value, 'local');
+    assert.equal(engine.options.length, configured ? 2 : 1);
+    assert.equal(app.$('#options .primary').disabled, false);
+    app.$('#options .primary').click();
+    await tick();
+    assert.equal(app.calls[0].options.body.get('manga_engine'), 'local');
+    if (configured) {
+      const choice = open();
+      choice.value = 'gemini';
+      choice.onchange();
+      assert.match(app.$('#options p:last-of-type').textContent, /60 page images.*billable/);
+      app.$('#options .primary').click();
+      await tick();
+      assert.equal(app.calls[1].options.body.get('manga_engine'), 'gemini');
+      assert.equal(open().value, 'local');
+    }
+    app.window.close();
+  }
 });

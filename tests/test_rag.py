@@ -257,7 +257,7 @@ def test_response_text_drops_thinking_blocks() -> None:
 def test_manga_ocr(client: TestClient, model: FakeModel) -> None:
     replies = iter(["Hello there", "NO_TEXT_FOUND"])
     model.handler = lambda _: next(replies)
-    response = upload(client, make_pdf("", ""), "manga")
+    response = upload(client, make_pdf("", ""), "manga", manga_engine="gemini")
     assert response.status_code == 200, response.text
     image = model.calls[0][-1].content[1]
     assert image["type"] == "image" and image["mime_type"] == "image/png"  # type: ignore[index]
@@ -267,26 +267,29 @@ def test_manga_ocr(client: TestClient, model: FakeModel) -> None:
 
 def test_manga_page_cap_is_reported(settings: Settings, model: FakeModel) -> None:
     with client_for(replace(settings, max_manga_pages=1), model, FakeEmbeddings()) as c:
-        response = upload(c, make_pdf("", ""), "manga")
+        response = upload(c, make_pdf("", ""), "manga", manga_engine="gemini")
         assert "only the first 1 of 2 pages" in response.json()["message"]
         assert "not processed" in chat(c, "page 2", "manga").json()["answer"]
 
 
 def test_manga_failures_keep_previous_volume(client: TestClient, model: FakeModel) -> None:
     model.handler = lambda _: "first volume"
-    upload(client, make_pdf(""), "manga")
+    upload(client, make_pdf(""), "manga", manga_engine="gemini")
     model.handler = _raise(ApiError(401))
     model.calls.clear()
-    assert upload(client, make_pdf("", "", ""), "manga").status_code == 502
+    assert (
+        upload(client, make_pdf("", "", ""), "manga", manga_engine="gemini").status_code
+        == 502
+    )
     assert len(model.calls) == 1  # A rejected key stops the whole upload at once.
     model.handler = lambda _: "NO_TEXT_FOUND"
-    assert upload(client, make_pdf(""), "manga").status_code == 422
+    assert upload(client, make_pdf(""), "manga", manga_engine="gemini").status_code == 422
     assert "first volume" in chat(client, "page 1", "manga").json()["answer"]
 
 
 def test_manga_and_chat_without_a_key(settings: Settings) -> None:
     with client_for(settings, None, FakeEmbeddings()) as c:
-        assert upload(c, make_pdf(""), "manga").status_code == 503
+        assert upload(c, make_pdf(""), "manga", manga_engine="gemini").status_code == 503
         assert c.get("/api/health").json()["llm_configured"] is False
 
 
@@ -336,7 +339,7 @@ def test_one_unrenderable_manga_page_is_only_a_warning(
         return real(path, index, settings)
 
     monkeypatch.setattr(pdf_extract, "render_page", render)
-    response = upload(client, make_pdf(*[""] * 6), "manga")
+    response = upload(client, make_pdf(*[""] * 6), "manga", manga_engine="gemini")
     assert response.status_code == 200, response.text
     assert "could not be read: 4." in response.json()["message"]
 
@@ -362,5 +365,8 @@ def test_only_outages_abort_early(
     model.handler = handler
     once = replace(settings, llm_max_attempts=1)
     with client_for(once, model, FakeEmbeddings()) as c:
-        assert upload(c, make_pdf(*[""] * 20), "manga").status_code == status
+        assert (
+            upload(c, make_pdf(*[""] * 20), "manga", manga_engine="gemini").status_code
+            == status
+        )
         assert len(model.calls) == calls

@@ -246,7 +246,7 @@ $('settings').onclick = () => {
         settings.local_ocr
           ? 'Local scan OCR enabled (' + settings.ocr_language + ').'
           : 'Local scan OCR disabled.',
-        'Text embeddings run on your CPU. Questions, relevant text and manga images go to Gemini. Chat stays in this tab until you clear it or reload.',
+        'Text embeddings run on your CPU. Gemini receives AI questions and relevant text. Only optional Gemini OCR sends comic images. Chat stays in this tab until you clear it or reload.',
       ].join(' '),
     ),
     button('Refresh library', () => {
@@ -600,6 +600,11 @@ function prepare(file, mode) {
   ocr.setAttribute('aria-label', 'Text recognition');
   ocr.add(new Option('Automatic · text and scans', 'auto'));
   ocr.add(new Option('OCR every page · slower', 'all'));
+  const comicEngine = element('select');
+  comicEngine.setAttribute('aria-label', 'Comic processing');
+  comicEngine.add(new Option(settings.local_ocr ? 'Fast local OCR · all pages' : 'Local · selectable text only', 'local'));
+  if (settings.llm_configured)
+    comicEngine.add(new Option('Gemini dialogue · slower, may cost money', 'gemini'));
   const warning = element('p');
   const submit = button(
     'Upload',
@@ -612,7 +617,7 @@ function prepare(file, mode) {
         return;
       }
       setMode(picker.value);
-      uploadFile(file, picker.value, secret, !ocr.hidden && ocr.value === 'all');
+      uploadFile(file, picker.value, secret, !ocr.hidden && ocr.value === 'all', comicEngine.value);
     },
     'primary',
   );
@@ -622,25 +627,29 @@ function prepare(file, mode) {
     shownVersion = state.doc?.document_id;
     const manga = picker.value === 'manga';
     ocr.hidden = manga || !settings.local_ocr;
-    const info = manga
-      ? settings.llm_configured
-        ? 'Gemini will receive up to ' +
-          settings.max_manga_pages +
-          ' page images for dialogue OCR. This can use billable quota.'
-        : 'Manga OCR requires Gemini.'
-      : settings.local_ocr
-        ? 'Local OCR (' + settings.ocr_language + ') reads scans. For garbled text, try OCR on every page.'
-        : 'Selectable text only. Enable local OCR for scans.';
+    comicEngine.hidden = !manga;
+    if (!manga) comicEngine.value = 'local';
+    let info = 'Selectable text only. Enable local OCR for scans.';
+    if (manga && comicEngine.value === 'gemini') {
+      info = 'Gemini receives up to ' + settings.max_manga_pages +
+        ' page images. This can take several minutes and use billable quota.';
+    } else if (settings.local_ocr) {
+      info = manga
+        ? 'Reads the whole comic on this computer (' + settings.ocr_language +
+          '). Stylized lettering and reading order may be inaccurate.'
+        : 'Local OCR (' + settings.ocr_language + ') reads scans. For garbled text, try OCR on every page.';
+    }
     warning.textContent =
       info + (state.doc ? ' A new index replaces ' + state.doc.filename + ' and clears its chat.' : '');
     submit.textContent = state.doc ? 'Replace PDF' : 'Upload PDF';
-    submit.disabled = state.uploading || (manga && !settings.llm_configured);
+    submit.disabled = state.uploading;
   };
+  comicEngine.onchange = picker.onchange;
   picker.onchange();
   dialog(
     'Choose a workspace',
     element('strong', 'selected-file', file.name),
-    picker, ocr, password, privacy, warning, submit,
+    picker, ocr, comicEngine, password, privacy, warning, submit,
   );
 }
 fileInput.onchange = () => {
@@ -659,13 +668,14 @@ dropZone.ondrop = (e) => {
   if (e.dataTransfer.files.length !== 1) return notice('Drop one PDF at a time.');
   prepare(e.dataTransfer.files[0], null);
 };
-async function uploadFile(file, mode, password, forceOCR) {
+async function uploadFile(file, mode, password, forceOCR, comicEngine) {
   const state = modes[mode];
   if (state.uploading) return;
   revision++;
   const form = new FormData();
   form.append('file', file);
   form.append('book_type', mode);
+  if (mode === 'manga') form.append('manga_engine', comicEngine);
   if (password) form.append('password', password);
   if (forceOCR) form.append('force_ocr', 'true');
   form.append('expected', state.doc?.document_id || 'empty');

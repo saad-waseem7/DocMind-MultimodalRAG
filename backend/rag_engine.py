@@ -12,6 +12,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import Literal
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
@@ -146,6 +147,7 @@ class RagService:
         digest: str,
         password: str = "",
         force_ocr: bool = False,
+        manga_engine: Literal["local", "gemini"] = "local",
     ) -> IngestResult:
         lock = self._ingest_locks[mode]
         if not lock.acquire(blocking=False):
@@ -155,6 +157,8 @@ class RagService:
             # A password must always go through PDF authentication. Forced OCR
             # is an explicit retry, even if the previous upload used it too.
             key = "" if password or force_ocr else _reuse_key(self.settings, mode, digest)
+            if mode == "manga" and key:
+                key = f"comic-v1-{manga_engine}-{key}"
             existing = self.store.check_upload(mode, expected, filename, key)
             if existing:
                 return IngestResult(
@@ -175,27 +179,37 @@ class RagService:
                     f"Reading PDF with local OCR · {done:,} of {total:,} pages", done, total
                 )
 
-            if mode == "manga":
-                if force_ocr:
-                    raise AppError(422, "Choose Textbook or Novel for local OCR.")
+            if mode == "manga" and force_ocr:
+                raise AppError(422, "Select a comic processing mode instead.")
+            if mode == "manga" and manga_engine == "gemini":
                 page_count, pages = self._ocr(path, warnings, password)
                 if warnings:
                     key = ""
                 extraction = "dialogue"
             else:
-                result = pdf_extract.read_pdf(
-                    path,
-                    self.settings,
-                    password=password,
-                    force_ocr=force_ocr,
-                    progress=reading,
-                )
+                if mode == "manga":
+                    result = pdf_extract.read_comic(
+                        path, self.settings, password=password, progress=reading
+                    )
+                else:
+                    result = pdf_extract.read_pdf(
+                        path,
+                        self.settings,
+                        password=password,
+                        force_ocr=force_ocr,
+                        progress=reading,
+                    )
                 pages = result.pages
                 page_count = len(pages)
                 warnings.extend(result.warnings)
                 if result.warnings:
                     key = ""
                 extraction = "text+ocr" if result.ocr_pages else "text"
+                if mode == "manga" and result.ocr_pages:
+                    extraction = "comic-ocr"
+                    warnings.append(
+                        "Local comic OCR can miss stylized lettering or mix reading order."
+                    )
                 empty = sum(not text.strip() for text in pages.values())
                 if empty == page_count:
                     if result.ocr_pages:

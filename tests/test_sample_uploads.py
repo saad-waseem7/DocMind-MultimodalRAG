@@ -26,7 +26,11 @@ def test_sample_upload(settings: Settings, mode: str, relative_path: str) -> Non
             response = c.post(
                 "/api/upload",
                 files={"file": (path.name, pdf, "application/pdf")},
-                data={"book_type": mode, "expected": "empty"},
+                data={
+                    "book_type": mode,
+                    "expected": "empty",
+                    "manga_engine": "gemini" if mode == "manga" else "local",
+                },
             )
         assert response.status_code == 200, response.text
         doc = response.json()["document"]

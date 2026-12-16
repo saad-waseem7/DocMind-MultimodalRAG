@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,6 +21,10 @@ WORKER = Path(__file__).with_name("pdf_worker.py")
 _ERRORS: dict[str, tuple[int, str]] = {
     "encrypted": (422, "This PDF needs a password. Enter it in the upload dialog."),
     "password": (422, "Incorrect PDF password. Check it and try again."),
+    "ocr_install": (
+        503,
+        "Local OCR dependencies missing. Install requirements.txt and restart.",
+    ),
     "empty": (422, "The PDF has no pages."),
     "too_many_pages": (413, "The PDF has too many pages. Split it into smaller PDFs."),
     "too_much_text": (413, "The PDF contains too much text. Split it into smaller PDFs."),
@@ -49,6 +54,7 @@ def _run(
             for k in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LANG")
             if k in os.environ
         }
+        env["OPENBLAS_NUM_THREADS"] = "1"
         if tessdata:
             env["TESSDATA_PREFIX"] = str(tessdata)
             env["OCR_LANGUAGE"] = language
@@ -164,3 +170,59 @@ def render_page(source: Path, index: int, settings: Settings, password: str = ""
         settings.pdf_timeout_seconds,
         password=password,
     )
+
+
+def read_comic(
+    source: Path,
+    settings: Settings,
+    *,
+    password: str,
+    progress: Callable[[int, int], None],
+) -> Extraction:
+    """Read a whole comic in two independent, memory-limited parser processes."""
+    if not settings.tessdata:
+        return read_pdf(source, settings, password=password, progress=progress)
+    count = inspect_pdf(source, settings, password)
+    pages: dict[int, str] = {}
+    failed: list[int] = []
+    attempted = 0
+    remaining = settings.max_document_chars
+    deadline = time.monotonic() + settings.ocr_timeout_seconds
+    batch = 8
+    progress(0, count)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for start in range(0, count, 2 * batch):
+            timeout = min(settings.pdf_timeout_seconds, deadline - time.monotonic())
+            if timeout <= 0:
+                raise AppError(
+                    422, "Local OCR took too long. Split the PDF into smaller files."
+                )
+            jobs = [
+                pool.submit(
+                    _run,
+                    "comic",
+                    source,
+                    [settings.max_pdf_pages, remaining, offset, 0, batch],
+                    timeout,
+                    password=password,
+                    tessdata=settings.tessdata,
+                    language=settings.ocr_language,
+                )
+                for offset in range(start, min(start + 2 * batch, count), batch)
+            ]
+            for job in jobs:
+                data = json.loads(job.result())
+                if len(data["pages"]) != min(batch, count - len(pages)):
+                    raise AppError(*_UNREADABLE)
+                for text in data["pages"]:
+                    pages[len(pages) + 1] = text
+                    remaining -= len(text)
+                    if remaining < 0:
+                        raise AppError(*_ERRORS["too_much_text"])
+                attempted += data["attempted"]
+                failed.extend(data["failed"])
+                progress(len(pages), count)
+    warnings = []
+    if failed:
+        warnings.append(f"Local OCR failed on {len(failed)} pages.")
+    return Extraction(pages, warnings, attempted)

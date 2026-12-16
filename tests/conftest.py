@@ -120,11 +120,13 @@ def upload(
     data: bytes,
     mode: str = "coding",
     name: str = "book.pdf",
+    *,
+    manga_engine: str = "local",
 ) -> Any:
     return client.post(
         "/api/upload",
         files={"file": (name, data, "application/pdf")},
-        data={"book_type": mode},
+        data={"book_type": mode, "manga_engine": manga_engine},
     )
 
 

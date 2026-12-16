@@ -30,9 +30,13 @@ def scanned_pdf(*, mixed: bool = False, copies: int = 1) -> bytes:
         return doc.tobytes()
 
 
-@pytest.mark.parametrize("mode", ["coding", "novel", "manga"])
+@pytest.mark.parametrize(
+    ("mode", "engine"),
+    [("coding", "local"), ("novel", "local"), ("manga", "local"), ("manga", "gemini")],
+)
 def test_password_upload(
     mode: str,
+    engine: str,
     client: TestClient,
     settings: Settings,
     model: FakeModel,
@@ -54,7 +58,12 @@ def test_password_upload(
         return client.post(
             "/api/upload",
             files={"file": ("A.PDF", pdf, "application/octet-stream")},
-            data={"book_type": mode, "expected": old, "password": password},
+            data={
+                "book_type": mode,
+                "expected": old,
+                "password": password,
+                "manga_engine": engine,
+            },
         )
 
     for password in ("", "wrong", "a" * 257):
@@ -71,7 +80,7 @@ def test_password_upload(
     assert not list((settings.data_dir / "tmp").iterdir())
     for path in settings.data_dir.rglob("*.json"):
         assert secret not in path.read_text()
-    if mode == "manga":
+    if engine == "gemini":
         assert len(model.calls) == 1
     else:
         assert "Private orchard" in chat(client, "page 1", mode).json()["answer"]
@@ -221,3 +230,70 @@ def test_ocr_failure_keeps_native_pages(settings: Settings, tmp_path: Path) -> N
         assert result.status_code == 200, result.text
         assert "could not be read on pages 3" in result.json()["message"]
         assert "Native heading" in chat(c, "page 3").json()["answer"]
+
+
+def test_default_comic_is_local_and_cache_is_per_engine(
+    client: TestClient, model: FakeModel
+) -> None:
+    pdf = make_pdf("Hello there")
+    files = {"file": ("comic.pdf", pdf)}
+    first = client.post("/api/upload", files=files, data={"book_type": "manga"}).json()
+    assert first["document"]["extraction"] == "text"
+    assert upload(client, pdf, "manga", "comic.pdf").json()["reused"]
+    assert not model.calls
+    remote = upload(client, pdf, "manga", "comic.pdf", manga_engine="gemini").json()
+    assert remote["document_id"] != first["document_id"]
+    assert len(model.calls) == 1
+    again = upload(client, pdf, "manga", "comic.pdf").json()
+    assert not again["reused"]
+    assert len(model.calls) == 1
+
+
+@pytest.mark.local_ocr
+def test_local_comic_reads_bubble_past_gemini_limit(settings: Settings) -> None:
+    local = replace(settings, tessdata=Settings.from_env().tessdata, max_manga_pages=1)
+    assert local.tessdata
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=420, height=500)
+        page.draw_oval((45, 75, 365, 230))
+        page.insert_text((105, 145), "ORCHARD HARVEST", fontsize=18)
+        image = page.get_pixmap(dpi=200).tobytes()
+    with pymupdf.open(stream=make_pdf(*[f"Intro {i}" for i in range(16)])) as doc:
+        page = doc.new_page(width=420, height=500)
+        page.insert_image(page.rect, stream=image)
+        pdf = doc.tobytes()
+    with client_for(local, None, FakeEmbeddings()) as c:
+        result = c.post(
+            "/api/upload", files={"file": ("comic.pdf", pdf)}, data={"book_type": "manga"}
+        )
+        assert result.status_code == 200, result.text
+        info = result.json()["document"]
+        assert info["processed_pages"] == info["text_pages"] == 17
+        assert info["extraction"] == "comic-ocr"
+        assert "Intro 8" in chat(c, "page 9", "manga").json()["answer"]
+        assert "HARVEST" in chat(c, "page 17", "manga").json()["answer"]
+        root = "/api/documents/manga/" + info["document_id"]
+        hits = c.post(root + "/search", json={"term": "orchard"}).json()["matches"]
+        assert [hit["page"] for hit in hits] == [17]
+
+
+def test_comic_batch_order_progress_and_character_limit(
+    settings: Settings, tmp_path: Path
+) -> None:
+    path = tmp_path / "comic.pdf"
+    pages = [f"Chapter {i}" for i in range(1, 18)]
+    path.write_bytes(make_pdf(*pages))
+    updates = []
+    local = replace(settings, tessdata=tmp_path)
+    result = pdf_extract.read_comic(
+        path, local, password="", progress=lambda i, n: updates.append((i, n))
+    )
+    assert list(result.pages.values()) == pages
+    assert updates == [(0, 17), (8, 17), (16, 17), (17, 17)]
+    with pytest.raises(AppError, match="too much text"):
+        pdf_extract.read_comic(
+            path,
+            replace(local, max_document_chars=100),
+            password="",
+            progress=lambda i, n: None,
+        )

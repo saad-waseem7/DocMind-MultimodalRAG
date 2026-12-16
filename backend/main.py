@@ -240,6 +240,7 @@ def create_app(
         expected: Annotated[str | None, Form(pattern="^(empty|[a-f0-9]{32})$")] = None,
         password: Annotated[str, Form(max_length=256)] = "",
         force_ocr: Annotated[bool, Form()] = False,
+        manga_engine: Annotated[Literal["local", "gemini"], Form()] = "local",
     ) -> dict[str, object]:
         rag = service(request)
         name = display_name(file.filename)
@@ -253,6 +254,7 @@ def create_app(
                 password=password,
                 force_ocr=force_ocr,
                 digest=digest,
+                manga_engine=manga_engine,
             )
         finally:
             path.unlink(missing_ok=True)

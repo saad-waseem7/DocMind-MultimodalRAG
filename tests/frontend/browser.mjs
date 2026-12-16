@@ -72,6 +72,15 @@ try {
   await page.click('.danger');
   await page.click('.danger');
   await page.waitForFunction(() => document.querySelector('#count').innerText.startsWith('0'));
+  await page.setInputFiles('#pdf-upload', pdf);
+  await page.getByLabel('Workspace', { exact: true }).selectOption('manga');
+  assert.equal(await page.getByLabel('Comic processing').inputValue(), 'local');
+  await page.click('#options .primary');
+  await page.waitForFunction(() => document.querySelector('#success-text').innerText.includes('orchard.pdf'));
+  await page.fill('#chat-input', 'page 2');
+  await page.click('#send-btn');
+  await page.waitForSelector('code');
+  assert.match(await page.textContent('code'), /orchard blooms/);
   assert.deepEqual(errors, []);
 } finally {
   await browser.close();

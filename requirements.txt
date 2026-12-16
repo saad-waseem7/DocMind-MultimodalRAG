@@ -17,6 +17,7 @@ onnxruntime==1.32.0
 # Generate the CPU-only INT8 graph locally from the same verified MiniLM weights.
 onnx==1.23.2
 PyMuPDF==2.2
+opencv-python-headless==4.14.0.94
 
 # Transitive pin retained to avoid known advisories.
 filelock==4.6.1
