@@ -14,7 +14,7 @@ _ROLES: dict[BookType, str] = {
     "novel": "You are a reading companion helping with a novel.",
     "manga": (
         "You are a reading companion for a manga or comic. You only see dialogue and "
-        "narration transcribed by OCR, not the artwork."
+        "narration. OCR can misread letters or reading order. Artwork is unavailable."
     ),
 }
 

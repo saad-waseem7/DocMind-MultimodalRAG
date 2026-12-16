@@ -3,22 +3,25 @@
 from __future__ import annotations
 
 import base64
-import logging
+import hashlib
+import json
 import re
 import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Protocol
+from typing import Literal
 
-from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 import pdf_extract
 from config import Settings
 from errors import AppError
 from llm import LLMClient, LLMError
+from local_embeddings import Embeddings
+from local_embeddings import LazyEmbeddings as LazyEmbeddings
 from locate import Location, fenced, parse_location
 from prompts import NOT_FOUND, Prompt
 from retrieval import select_chunks, validate_citations
@@ -31,8 +34,6 @@ from store import (
     DocumentStore,
 )
 from summarize import Batch, plan_batches
-
-log = logging.getLogger("docmind.rag")
 
 NO_TEXT = "NO_TEXT_FOUND"
 _NOTHING = "NOTHING_RELEVANT"
@@ -50,47 +51,36 @@ _GLOBAL = re.compile(
 )
 
 
-class Embeddings(Protocol):
-    def embed_documents(self, texts: list[str]) -> list[list[float]]: ...
-
-    def embed_query(self, text: str) -> list[float]: ...
-
-
-class LazyEmbeddings:
-    """Loads the local model on first use, so importing and starting stay cheap."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._model: ONNXMiniLM_L6_V2 | None = None
-
-    def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        # Serialize batches across modes. Chroma downloads and verifies the MiniLM
-        # archive on first use. Never fall back to a different vector space.
-        with self._lock:
-            try:
-                if self._model is None:
-                    self._model = ONNXMiniLM_L6_V2(
-                        preferred_providers=["CPUExecutionProvider"]
-                    )
-                vectors = self._model([t.replace("\n", " ") for t in texts])
-                return [vector.tolist() for vector in vectors]
-            except Exception as exc:
-                log.error("embedding failed: %s", type(exc).__name__)
-                raise AppError(
-                    503,
-                    "The local embedding model is unavailable. Check the first-run "
-                    "download and free disk space, then retry.",
-                ) from exc
-
-    def embed_query(self, text: str) -> list[float]:
-        return self.embed_documents([text])[0]
-
-
 @dataclass(frozen=True, slots=True)
 class IngestResult:
     info: DocumentInfo
     message: str
     warnings: list[str]
+    reused: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Progress:
+    stage: str = ""
+    done: int = 0
+    total: int = 0
+
+
+def _reuse_key(settings: Settings, mode: BookType, digest: str) -> str:
+    """Bump the format when changing extraction, chunk boundaries or vector space."""
+    options = (
+        "minilm-v1",
+        mode,
+        digest,
+        settings.max_document_chars,
+        settings.max_pdf_pages,
+        settings.fast_indexing,
+        settings.ocr_language if settings.tessdata else None,
+        (settings.gemini_model, settings.max_manga_pages, settings.manga_max_image_px)
+        if mode == "manga"
+        else None,
+    )
+    return hashlib.sha256(json.dumps(options).encode()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,29 +133,94 @@ class RagService:
         self.embeddings = embeddings
         self._sleep = sleep
         self._clock = clock
-        self.progress = dict.fromkeys(BOOK_TYPES, "")
+        self.progress = dict.fromkeys(BOOK_TYPES, Progress())
         self._ingest_locks = {mode: threading.Lock() for mode in BOOK_TYPES}
 
     # ----- ingestion ---------------------------------------------------------
     def ingest(
-        self, mode: BookType, path: Path, filename: str, expected: str | None = None
+        self,
+        mode: BookType,
+        path: Path,
+        filename: str,
+        expected: str | None = None,
+        *,
+        digest: str,
+        password: str = "",
+        force_ocr: bool = False,
+        manga_engine: Literal["local", "gemini"] = "local",
     ) -> IngestResult:
         lock = self._ingest_locks[mode]
         if not lock.acquire(blocking=False):
             raise AppError(409, "Another upload for this mode is still processing.")
         try:
             warnings: list[str] = []
-            self.store.check_upload(mode, expected)
-            self.progress[mode] = "Reading PDF…"
+            # A password must always go through PDF authentication. Forced OCR
+            # is an explicit retry, even if the previous upload used it too.
+            key = "" if password or force_ocr else _reuse_key(self.settings, mode, digest)
+            if mode == "manga" and key:
+                key = f"comic-v1-{manga_engine}-{key}"
+            existing = self.store.check_upload(mode, expected, filename, key)
+            if existing:
+                return IngestResult(
+                    existing,
+                    f"{filename} is already indexed.",
+                    list(existing.warnings),
+                    reused=True,
+                )
+            self.progress[mode] = Progress("Reading PDF…")
 
             def indexing(done: int, total: int) -> None:
-                self.progress[mode] = f"Indexing passages · {done:,} of {total:,} complete"
+                self.progress[mode] = Progress(
+                    f"Indexing passages · {done:,} of {total:,} complete", done, total
+                )
 
-            if mode == "manga":
-                page_count, pages = self._ocr(path, warnings)
+            def reading(done: int, total: int) -> None:
+                self.progress[mode] = Progress(
+                    f"Reading PDF with local OCR · {done:,} of {total:,} pages", done, total
+                )
+
+            if mode == "manga" and force_ocr:
+                raise AppError(422, "Select a comic processing mode instead.")
+            if mode == "manga" and manga_engine == "gemini":
+                page_count, pages = self._ocr(path, warnings, password)
+                if warnings:
+                    key = ""
+                extraction = "dialogue"
             else:
-                page_count, pages = pdf_extract.extract_pages(path, self.settings)
+                if mode == "manga":
+                    result = pdf_extract.read_comic(
+                        path, self.settings, password=password, progress=reading
+                    )
+                else:
+                    result = pdf_extract.read_pdf(
+                        path,
+                        self.settings,
+                        password=password,
+                        force_ocr=force_ocr,
+                        progress=reading,
+                    )
+                pages = result.pages
+                page_count = len(pages)
+                warnings.extend(result.warnings)
+                if result.warnings:
+                    key = ""
+                extraction = "text+ocr" if result.ocr_pages else "text"
+                if mode == "manga" and result.ocr_pages:
+                    extraction = "comic-ocr"
+                    warnings.append(
+                        "Local comic OCR can miss stylized lettering or mix reading order."
+                    )
                 empty = sum(not text.strip() for text in pages.values())
+                if empty == page_count:
+                    if result.ocr_pages:
+                        hint = "Check the scan quality and OCR language."
+                    elif not self.settings.tessdata:
+                        hint = "For scans, enable local OCR or upload a searchable PDF."
+                    else:
+                        hint = (
+                            "Check that the PDF has visible text, or try OCR on every page."
+                        )
+                    raise AppError(422, "No readable text was found. " + hint)
                 if empty:
                     warnings.append(f"{empty} of {page_count} pages have no readable text.")
             if sum(map(len, pages.values())) > self.settings.max_document_chars:
@@ -181,19 +236,23 @@ class RagService:
                 progress=indexing,
                 byte_count=path.stat().st_size,
                 warnings=warnings,
-                extraction="dialogue"
-                if mode == "manga"
-                else ("text+ocr" if self.settings.tessdata else "text"),
+                extraction=extraction,
+                reuse_key=key,
             )
         finally:
-            self.progress[mode] = ""
+            self.progress[mode] = Progress()
             lock.release()
         message = f"{filename} is ready."
         return IngestResult(info, " ".join([message, *warnings]), warnings)
 
-    def _ocr(self, path: Path, warnings: list[str]) -> tuple[int, dict[int, str]]:
+    def _ocr(
+        self, path: Path, warnings: list[str], password: str
+    ) -> tuple[int, dict[int, str]]:
         self.llm.require()
-        page_count = pdf_extract.inspect_pdf(path, self.settings)
+        page_count = pdf_extract.inspect_pdf(path, self.settings, password)
+        render = pdf_extract.render_page
+        if password:
+            render = partial(render, password=password)
         limit = min(page_count, self.settings.max_manga_pages)
         deadline = self._clock() + self.settings.manga_timeout_seconds
         pages = {number: "" for number in range(1, limit + 1)}
@@ -207,13 +266,15 @@ class RagService:
             f"guess illegible words. If there is no legible text, reply exactly {NO_TEXT}."
         )
         for number in range(1, limit + 1):
-            self.progress["manga"] = f"Reading dialogue · page {number} of {limit}"
+            self.progress["manga"] = Progress(
+                f"Reading dialogue · page {number} of {limit}", number - 1, limit
+            )
             if self._clock() > deadline:
                 raise AppError(504, "Manga processing exceeded the time limit.")
             if number > 1:
                 self._sleep(self.settings.manga_page_delay_seconds)
             try:
-                image = pdf_extract.render_page(path, number - 1, self.settings)
+                image = render(path, number - 1, self.settings)
                 text = self.llm.generate(
                     prompt.system,
                     [

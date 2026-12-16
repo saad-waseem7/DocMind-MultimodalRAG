@@ -3,14 +3,29 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
 BACKEND_DIR = Path(__file__).resolve().parent
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 MIN_TOKEN_LENGTH = 24
+
+
+def _fast_indexing(value: str | None) -> bool:
+    if value in ("0", "1"):
+        return value == "1"
+    if value is not None:
+        raise ValueError("FAST_INDEXING must be 0 or 1")
+    # Only auto-enable on CPUs with native vector integer dot products.
+    if sys.platform == "linux":
+        with suppress(OSError):
+            flags = Path("/proc/cpuinfo").read_text(errors="replace").split()
+            return "avx512_vnni" in flags or "avx_vnni" in flags
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,9 +47,12 @@ class Settings:
     max_upload_bytes: int = 150 * 1024 * 1024
     max_json_bytes: int = 2 * 1024 * 1024
     tessdata: Path | None = None
+    ocr_language: str = "eng"
+    ocr_timeout_seconds: float = 1800.0
     max_pdf_pages: int = 2000
     max_document_chars: int = 5_000_000
     pdf_timeout_seconds: float = 120.0
+    fast_indexing: bool = False
 
     retriever_k: int = 12
     max_history_turns: int = 6
@@ -99,13 +117,38 @@ class Settings:
             data_dir = BACKEND_DIR / data_dir
 
         tessdata = text("TESSDATA_PREFIX")
-        local_data = Path(sys.prefix) / "share" / "tessdata"
-        if not tessdata and (local_data / "eng.traineddata").is_file():
-            tessdata = str(local_data)
-        if tessdata and not (Path(tessdata) / "eng.traineddata").is_file():
-            raise ValueError("TESSDATA_PREFIX must point to a folder with eng.traineddata")
+        languages = text("OCR_LANGUAGE") or "eng"
+        if not re.fullmatch(r"[a-zA-Z0-9_]+(?:\+[a-zA-Z0-9_]+)*", languages):
+            raise ValueError("OCR_LANGUAGE must contain language codes such as eng+fra")
+        candidates = (
+            [Path(tessdata)]
+            if tessdata
+            else [
+                Path(sys.prefix) / "share" / "tessdata",
+                Path("/usr/share/tesseract-ocr/5/tessdata"),
+                Path("/usr/share/tessdata"),
+            ]
+        )
+        data = next(
+            (
+                folder
+                for folder in candidates
+                if all(
+                    (folder / f"{lang}.traineddata").is_file()
+                    for lang in languages.split("+")
+                )
+            ),
+            None,
+        )
+        if data is None and (tessdata or text("OCR_LANGUAGE")):
+            raise ValueError(
+                "Missing Tesseract data for OCR_LANGUAGE. Check TESSDATA_PREFIX."
+            )
         return cls(
-            tessdata=Path(tessdata).resolve() if tessdata else None,
+            fast_indexing=_fast_indexing(text("FAST_INDEXING")),
+            tessdata=data.resolve() if data else None,
+            ocr_language=languages,
+            ocr_timeout_seconds=number("OCR_TIMEOUT_SECONDS", 1800.0, 5.0, 7200.0),
             data_dir=data_dir,
             host=text("HOST") or defaults.host,
             port=integer("PORT", defaults.port, 1, 65535),

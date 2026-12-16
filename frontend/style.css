@@ -242,6 +242,22 @@ h2 + p {
 #library {
   padding: clamp(32px, 6vh, 72px) 0 28px;
 }
+#library-status[data-state='loading'] {
+  color: var(--blue);
+}
+#library-status[data-state='ready'] {
+  color: var(--teal);
+  font-weight: 700;
+  animation: appear 0.2s ease-out;
+}
+#refresh[aria-busy='true'] .glyph {
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
 #drop-zone {
   margin: 30px 0 38px;
   position: relative;

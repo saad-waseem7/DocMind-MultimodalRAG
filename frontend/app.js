@@ -33,6 +33,9 @@ let currentMode = 'coding';
 let settings = {};
 let requestedMode = null;
 let revision = 0;
+let viewVersion = 0;
+let libraryTimer;
+const libraryIntro = $('library-status').textContent;
 let memoryToken = '';
 let readerRequest = 0;
 let searchRequest = 0;
@@ -243,8 +246,10 @@ $('settings').onclick = () => {
         settings.llm_configured
           ? 'Gemini key configured. Requests may use billable quota.'
           : 'Gemini unavailable. Page lookup and search work locally.',
-        settings.local_ocr ? 'Local English OCR enabled for scans.' : 'Local scan OCR disabled.',
-        'Text embeddings run on your CPU. Questions, relevant text and manga images go to Gemini. Chat stays in this tab until you clear it or reload.',
+        settings.local_ocr
+          ? 'Local scan OCR enabled (' + settings.ocr_language + ').'
+          : 'Local scan OCR disabled.',
+        'Text embeddings run on your CPU. Gemini receives AI questions and relevant text. Only optional Gemini OCR sends comic images. Chat stays in this tab until you clear it or reload.',
       ].join(' '),
     ),
     button('Refresh library', () => {
@@ -275,7 +280,7 @@ function metadata(doc) {
 function renderControls() {
   const state = modes[currentMode];
   $('upload-status').classList.toggle('hidden', !state.uploading);
-  $('upload-status').querySelector('span').textContent = state.progress || '';
+  renderProgress(state);
   $('upload-success').classList.toggle('hidden', state.uploading || !state.successMsg);
   $('success-text').textContent = state.successMsg;
   sendBtn.disabled = state.pending || state.uploading;
@@ -320,6 +325,17 @@ function renderControls() {
       : 'Gemini is off. Try “page 1” or “page 2 line 3”.';
   }
 }
+function renderProgress(state) {
+  const status = $('upload-status');
+  const bar = status.querySelector('progress');
+  status.querySelector('span').textContent = state.progress || '';
+  if (state.total > 0) {
+    bar.max = state.total;
+    bar.value = state.done;
+  } else {
+    bar.removeAttribute('value');
+  }
+}
 function closeReader() {
   readerRequest++;
   searchRequest++;
@@ -329,6 +345,7 @@ function closeReader() {
   $('term').value = '';
 }
 function setMode(mode) {
+  viewVersion++;
   const old = modes[currentMode];
   old.draft = chatInput.value;
   currentMode = mode;
@@ -361,14 +378,33 @@ function reset(mode, doc) {
     }
   }
 }
-async function loadDocuments() {
+function libraryStatus(state = '') {
+  clearTimeout(libraryTimer);
+  const status = $('library-status');
+  const loading = state === 'loading';
+  $('refresh').disabled = loading;
+  $('refresh').setAttribute('aria-busy', String(loading));
+  status.dataset.state = state;
+  if (loading) status.textContent = 'Refreshing library…';
+  else if (state === 'ready') {
+    status.textContent = 'Library refreshed. ' + $('count').textContent + '.';
+    libraryTimer = setTimeout(() => libraryStatus(), 4000);
+  } else status.textContent = libraryIntro;
+}
+function invalidateLibrary() {
+  revision++;
+  libraryStatus();
+}
+async function loadDocuments(showResult = false) {
   const ticket = ++revision;
+  libraryStatus('loading');
   try {
     const docs = await api('/api/documents');
     if (ticket !== revision) return;
     for (const mode of Object.keys(names)) {
       const info = docs[mode] || null;
       if (modes[mode].doc?.document_id !== info?.document_id) reset(mode, info);
+      else modes[mode].doc = info;
     }
     renderControls();
     const capabilities = await api('/api/settings');
@@ -383,21 +419,30 @@ async function loadDocuments() {
       settings.max_pdf_pages.toLocaleString() +
       ' pages';
     renderControls();
+    libraryStatus(showResult ? 'ready' : '');
   } catch (error) {
     if (ticket !== revision) return;
+    libraryStatus();
     $('health').textContent = 'Disconnected';
     $('health').className = '';
     notice(describeError(error));
   }
 }
 function home() {
+  viewVersion++;
   $('workspace').hidden = true;
   $('library').hidden = false;
   closeReader();
   notice();
-  loadDocuments();
+  $('library-title').focus({ preventScroll: true });
+  document.body.scrollIntoView?.();
+  loadDocuments(true);
 }
-$('home').onclick = $('brand').onclick = $('refresh').onclick = home;
+$('home').onclick = $('brand').onclick = home;
+$('refresh').onclick = () => {
+  notice();
+  loadDocuments(true);
+};
 
 function messageShell(isUser) {
   const message = element('div', 'message ' + (isUser ? 'user-msg' : 'system-msg'));
@@ -572,18 +617,39 @@ function prepare(file, mode) {
   const picker = element('select');
   picker.setAttribute('aria-label', 'Workspace');
   for (const key of Object.keys(names)) picker.add(new Option(names[key], key));
-  picker.value = mode || Object.keys(names).find((key) => !modes[key].doc) || 'coding';
+  picker.value = mode || ['coding', 'novel'].find((key) => !modes[key].doc) || 'coding';
+  const password = element('input');
+  password.type = 'password';
+  password.placeholder = 'PDF password (if required)';
+  password.setAttribute('aria-label', 'PDF password');
+  password.autocomplete = 'off';
+  password.maxLength = 256;
+  const privacy = element('p', '', 'Extracted text is saved locally without the PDF password.');
+  privacy.hidden = true;
+  password.oninput = () => { privacy.hidden = !password.value; };
+  panel.addEventListener('close', () => { password.value = ''; }, { once: true });
+  const ocr = element('select');
+  ocr.setAttribute('aria-label', 'Text recognition');
+  ocr.add(new Option('Automatic · text and scans', 'auto'));
+  ocr.add(new Option('OCR every page · slower', 'all'));
+  const comicEngine = element('select');
+  comicEngine.setAttribute('aria-label', 'Comic processing');
+  comicEngine.add(new Option(settings.local_ocr ? 'Fast local OCR · all pages' : 'Local · selectable text only', 'local'));
+  if (settings.llm_configured)
+    comicEngine.add(new Option('Gemini dialogue · slower, may cost money', 'gemini'));
   const warning = element('p');
   const submit = button(
     'Upload',
     () => {
+      const secret = password.value;
+      password.value = '';
       panel.close();
       if (modes[picker.value].doc?.document_id !== shownVersion) {
         notice('Workspace changed. Choose the file again to review replacement.');
         return;
       }
       setMode(picker.value);
-      uploadFile(file, picker.value);
+      uploadFile(file, picker.value, secret, !ocr.hidden && ocr.value === 'all', comicEngine.value);
     },
     'primary',
   );
@@ -592,20 +658,31 @@ function prepare(file, mode) {
     const state = modes[picker.value];
     shownVersion = state.doc?.document_id;
     const manga = picker.value === 'manga';
-    const info = manga
-      ? settings.llm_configured
-        ? 'Gemini will receive up to ' +
-          settings.max_manga_pages +
-          ' page images for dialogue OCR. This can use billable quota.'
-        : 'Manga OCR requires Gemini.'
-      : 'Text is indexed locally on your CPU.';
+    ocr.hidden = manga || !settings.local_ocr;
+    comicEngine.hidden = !manga;
+    if (!manga) comicEngine.value = 'local';
+    let info = 'Selectable text only. Enable local OCR for scans.';
+    if (manga && comicEngine.value === 'gemini') {
+      info = 'Gemini receives up to ' + settings.max_manga_pages +
+        ' page images. This can take several minutes and use billable quota.';
+    } else if (settings.local_ocr) {
+      info = manga
+        ? 'Reads the whole comic on this computer (' + settings.ocr_language +
+          '). Stylized lettering and reading order may be inaccurate.'
+        : 'Local OCR (' + settings.ocr_language + ') reads scans. For garbled text, try OCR on every page.';
+    }
     warning.textContent =
-      info + (state.doc ? ' This replaces ' + state.doc.filename + ' and clears its chat.' : '');
+      info + (state.doc ? ' A new index replaces ' + state.doc.filename + ' and clears its chat.' : '');
     submit.textContent = state.doc ? 'Replace PDF' : 'Upload PDF';
-    submit.disabled = state.uploading || (manga && !settings.llm_configured);
+    submit.disabled = state.uploading;
   };
+  comicEngine.onchange = picker.onchange;
   picker.onchange();
-  dialog('Choose a workspace', element('strong', 'selected-file', file.name), picker, warning, submit);
+  dialog(
+    'Choose a workspace',
+    element('strong', 'selected-file', file.name),
+    picker, ocr, comicEngine, password, privacy, warning, submit,
+  );
 }
 fileInput.onchange = () => {
   const [file] = fileInput.files;
@@ -623,39 +700,51 @@ dropZone.ondrop = (e) => {
   if (e.dataTransfer.files.length !== 1) return notice('Drop one PDF at a time.');
   prepare(e.dataTransfer.files[0], null);
 };
-async function uploadFile(file, mode) {
+async function uploadFile(file, mode, password, forceOCR, comicEngine) {
   const state = modes[mode];
   if (state.uploading) return;
-  revision++;
+  const uploadView = viewVersion;
+  invalidateLibrary();
   const form = new FormData();
   form.append('file', file);
   form.append('book_type', mode);
+  if (mode === 'manga') form.append('manga_engine', comicEngine);
+  if (password) form.append('password', password);
+  if (forceOCR) form.append('force_ocr', 'true');
   form.append('expected', state.doc?.document_id || 'empty');
   state.uploading = true;
+  state.total = 0;
   state.progress = 'Uploading ' + file.name + '…';
+  let active = true;
+  let timer;
   const poll = async () => {
     try {
-      const { stage } = await api('/api/progress/' + mode, {}, false);
-      if (stage && state.uploading) {
+      const { stage, done, total } = await api('/api/progress/' + mode, {}, false);
+      if (stage && active) {
         state.progress = stage;
-        renderControls();
+        state.done = done;
+        state.total = total;
+        if (mode === currentMode) renderProgress(state);
       }
     } catch {
       /* Upload result is authoritative. */
     }
+    if (active) timer = setTimeout(poll, 1000);
   };
-  const timer = setInterval(poll, 1800);
+  timer = setTimeout(poll, 350);
   renderControls();
   try {
     const data = await api('/api/upload', { method: 'POST', body: form });
     const hadContext = state.history.length > 0 || state.pending;
-    revision++;
-    reset(mode, data.document);
+    invalidateLibrary();
+    const reused = data.reused && state.doc?.document_id === data.document.document_id;
+    if (reused) state.doc = data.document;
+    else reset(mode, data.document);
     state.successMsg = data.message;
-    if (hadContext) addMessage(mode, 'Earlier context was cleared. This is a new document.');
-    if (mode === currentMode) setMode(mode);
+    if (hadContext && !reused) addMessage(mode, 'Earlier context was cleared. This is a new document.');
+    if (viewVersion === uploadView) setMode(mode);
     setTimeout(() => {
-      if (state.doc === data.document) {
+      if (state.doc?.document_id === data.document.document_id) {
         state.successMsg = '';
         renderControls();
       }
@@ -664,7 +753,8 @@ async function uploadFile(file, mode) {
     if (error.status === 409) await loadDocuments();
     notice('Upload failed (' + mode + '). ' + describeError(error));
   } finally {
-    clearInterval(timer);
+    active = false;
+    clearTimeout(timer);
     state.uploading = false;
     renderControls();
   }

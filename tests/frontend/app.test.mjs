@@ -29,7 +29,7 @@ function reply(body, status = 200) {
   return { ok: status < 400, status, json: async () => body };
 }
 
-async function load(handler = () => reply({})) {
+async function load(handler = () => reply({}), settings = {}) {
   const dom = new JSDOM(html, {
     url: 'http://localhost:8000/',
     runScripts: 'outside-only',
@@ -57,11 +57,11 @@ async function load(handler = () => reply({})) {
     const path = new URL(url).pathname;
     if (path === '/api/documents') return reply({ coding: doc('a'), novel: doc('b'), manga: doc('c') });
     if (path === '/api/settings')
-      return reply({ llm_configured: true, max_upload_bytes: 1048576, max_pdf_pages: 100 });
+      return reply({ llm_configured: true, local_ocr: true, ocr_language: 'eng', max_upload_bytes: 1048576, max_pdf_pages: 100, max_manga_pages: 60, ...settings });
     calls.push({ path, options });
     const response = await handler(path, options, calls.length);
     if (path === '/api/upload' && response.ok)
-      return reply({ ...(await response.json()), document: doc('d') });
+      return reply({ document: doc('d'), ...(await response.json()) });
     return response;
   };
   scripts.forEach((source) => window.eval(source));
@@ -340,4 +340,204 @@ test('drafts are private to each workspace and successful replacement removes ol
   assert.doesNotMatch(app.$('#chat-box').textContent, /old question|old answer/);
   await app.send('new question');
   assert.equal(app.body(2).document_id, 'd'.repeat(32));
+});
+
+test('password and OCR choices are limited to the selected upload', async () => {
+  const app = await load(() => reply({ message: 'Ready' }));
+  const file = new app.window.File(['sample'], 'mixed.PDF');
+  const drop = () => app.$('#drop-zone').ondrop({ preventDefault() {}, dataTransfer: { files: [file] } });
+  drop();
+  const picker = app.$('[aria-label="Workspace"]');
+  const ocr = app.$('[aria-label="Text recognition"]');
+  const password = app.$('[aria-label="PDF password"]');
+  assert.equal(password.type, 'password');
+  password.value = 'only this file';
+  ocr.value = 'all';
+  picker.value = 'manga';
+  picker.onchange();
+  assert.equal(ocr.hidden, true);
+  picker.value = 'novel';
+  picker.onchange();
+  assert.equal(ocr.hidden, false);
+  app.$('#options .primary').click();
+  await tick();
+  assert.equal(password.value, '');
+  const form = app.calls[0].options.body;
+  assert.equal(form.get('password'), 'only this file');
+  assert.equal(form.get('force_ocr'), 'true');
+  assert.equal(form.get('expected'), 'b'.repeat(32));
+  await app.upload();
+  assert.equal(app.calls[1].options.body.has('password'), false);
+  assert.equal(app.calls[1].options.body.has('force_ocr'), false);
+  drop();
+  const cancelled = app.$('[aria-label="PDF password"]');
+  cancelled.value = 'cancelled';
+  app.$('#panel').close();
+  assert.equal(cancelled.value, '');
+});
+
+test('uploading the same active document keeps its history and draft', async () => {
+  const app = await load((path) =>
+    path === '/api/upload'
+      ? reply({
+          document: { document_id: 'a'.repeat(32), filename: 'a.pdf', page_count: 10 },
+          reused: true,
+          message: 'Already indexed.',
+        })
+      : reply({ answer: 'Saved answer' }),
+  );
+  await app.send('original question');
+  app.$('#chat-input').value = 'still writing';
+  await app.upload();
+  assert.equal(app.$('#chat-input').value, 'still writing');
+  assert.match(app.$('#chat-box').textContent, /Saved answer/);
+  assert.match(app.$('#success-text').textContent, /Already indexed/);
+  await app.send('follow up');
+  assert.equal(app.body(2).history[0].content, 'original question');
+});
+
+test('progress counts update the bar and late responses cannot replace a new upload', async () => {
+  const pending = deferred();
+  const slowPoll = deferred();
+  let polls = 0;
+  const app = await load((path) => {
+    if (path === '/api/upload') return pending.promise;
+    if (path === '/api/progress/coding') {
+      return ++polls === 1 ? reply({ stage: 'Indexing', done: 64, total: 100 }) : slowPoll.promise;
+    }
+    throw new Error(path);
+  });
+  const timers = [];
+  app.window.setTimeout = (fn) => timers.push(fn);
+  await app.upload();
+  await timers.shift()();
+  const bar = app.$('#upload-status progress');
+  assert.equal(bar.max, 100);
+  assert.equal(bar.value, 64);
+  const late = timers.shift()();
+  pending.resolve(reply({ message: 'Ready' }));
+  await tick();
+  slowPoll.resolve(reply({ stage: 'Outdated progress', done: 99, total: 100 }));
+  await late;
+  assert.ok(app.$('#upload-status').classList.contains('hidden'));
+  assert.doesNotMatch(app.$('#upload-status').textContent, /Outdated/);
+});
+
+test('comic uploads default to local even when Gemini is available', async () => {
+  for (const configured of [false, true]) {
+    const app = await load(() => reply({ message: 'Ready' }), { llm_configured: configured });
+    const open = () => {
+      const file = new app.window.File(['sample'], 'comic.pdf');
+      app.$('#drop-zone').ondrop({ preventDefault() {}, dataTransfer: { files: [file] } });
+      const workspace = app.$('[aria-label="Workspace"]');
+      workspace.value = 'manga';
+      workspace.onchange();
+      return app.$('[aria-label="Comic processing"]');
+    };
+    const engine = open();
+    assert.equal(engine.hidden, false);
+    assert.equal(engine.value, 'local');
+    assert.equal(engine.options.length, configured ? 2 : 1);
+    assert.equal(app.$('#options .primary').disabled, false);
+    app.$('#options .primary').click();
+    await tick();
+    assert.equal(app.calls[0].options.body.get('manga_engine'), 'local');
+    if (configured) {
+      const choice = open();
+      choice.value = 'gemini';
+      choice.onchange();
+      assert.match(app.$('#options p:last-of-type').textContent, /60 page images.*billable/);
+      app.$('#options .primary').click();
+      await tick();
+      assert.equal(app.calls[1].options.body.get('manga_engine'), 'gemini');
+      assert.equal(open().value, 'local');
+    }
+    app.window.close();
+  }
+});
+
+test('Library closes the reader, reloads metadata and preserves an unchanged workspace', async () => {
+  const app = await load(() => reply({ answer: 'Retained answer' }));
+  await app.send('A question');
+  app.$('#chat-input').value = 'Unsent draft';
+  app.$('#inspect').click();
+  const fetch = app.window.fetch;
+  const requests = [];
+  app.window.fetch = async (url, options) => {
+    const path = new URL(url).pathname;
+    requests.push(path);
+    if (path === '/api/documents')
+      return reply({ coding: { filename: 'Updated.pdf', document_id: 'a'.repeat(32), page_count: 18 } });
+    return fetch(url, options);
+  };
+  app.$('#home').click();
+  assert.equal(app.$('#reader').hidden, true);
+  assert.equal(app.$('#workspace').hidden, true);
+  assert.equal(app.$('#library').hidden, false);
+  assert.equal(app.window.document.activeElement, app.$('#library-title'));
+  await tick();
+  assert.deepEqual(requests, ['/api/documents', '/api/settings']);
+  assert.match(app.$('#library-status').textContent, /Library refreshed.*1 of 3/);
+  assert.equal(app.$('[data-mode="coding"] .description').textContent, 'Updated.pdf');
+  assert.match(app.$('[data-mode="coding"] .metadata').textContent, /18 pages/);
+  app.switchTo('coding');
+  assert.equal(app.$('#chat-input').value, 'Unsent draft');
+  assert.match(app.$('#chat-box').textContent, /Retained answer/);
+  app.window.close();
+});
+
+test('Refresh reports loading, failure and recovery, including the Settings action', async () => {
+  const app = await load();
+  app.$('#home').click();
+  await tick();
+  const fetch = app.window.fetch;
+  const pending = deferred();
+  let calls = 0;
+  app.window.fetch = () => {
+    calls++;
+    return pending.promise;
+  };
+  const refresh = app.$('#refresh');
+  refresh.click();
+  assert.match(app.$('#library-status').textContent, /Refreshing/);
+  assert.equal(refresh.getAttribute('aria-busy'), 'true');
+  refresh.click();
+  assert.equal(calls, 1);
+  pending.resolve(reply({ error: 'Server busy' }, 503));
+  await tick();
+  assert.match(app.$('#notice').textContent, /Server busy/);
+  assert.equal(refresh.disabled, false);
+  assert.equal(refresh.getAttribute('aria-busy'), 'false');
+  assert.doesNotMatch(app.$('#library-status').textContent, /refreshed/);
+  app.window.fetch = fetch;
+  refresh.click();
+  await tick();
+  assert.match(app.$('#library-status').textContent, /Library refreshed/);
+  assert.equal(app.$('#notice').hidden, true);
+  app.switchTo('manga');
+  app.$('#settings').click();
+  app.$('#options button:last-of-type').click();
+  await tick();
+  assert.equal(app.$('#panel').open, false);
+  assert.equal(app.$('#library').hidden, false);
+  assert.match(app.$('#library-status').textContent, /Library refreshed/);
+  app.window.close();
+});
+
+test('finishing a background upload respects Library navigation and ignores stale lists', async () => {
+  const upload = deferred();
+  const app = await load(() => upload.promise);
+  await app.upload();
+  const stale = deferred();
+  app.window.fetch = () => stale.promise;
+  app.$('#home').click();
+  upload.resolve(reply({ message: 'Ready' }));
+  await tick();
+  stale.resolve(reply({}));
+  await tick();
+  assert.equal(app.$('#library').hidden, false);
+  assert.equal(app.$('#workspace').hidden, true);
+  assert.equal(app.$('#refresh').disabled, false);
+  assert.equal(app.$('[data-mode="coding"] .description').textContent, 'd.pdf');
+  app.window.close();
 });

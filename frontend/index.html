@@ -117,13 +117,13 @@
     </header>
     <main>
       <div id="notice" role="alert" hidden></div>
-      <div id="upload-status" class="hidden" role="status"><progress></progress><span></span></div>
+      <div id="upload-status" class="hidden" role="status"><progress aria-label="PDF processing"></progress><span></span></div>
       <div id="upload-success" class="hidden" role="status"><span id="success-text"></span></div>
       <section id="library">
         <div class="row">
           <div>
-            <h1>Document library</h1>
-            <p>Read, search and chat with your PDFs in three dedicated workspaces.</p>
+            <h1 id="library-title" tabindex="-1">Document library</h1>
+            <p id="library-status" role="status">Read, search and chat with your PDFs in three dedicated workspaces.</p>
           </div>
           <button class="icon" id="refresh" title="Refresh library" aria-label="Refresh library">
             <svg class="glyph" aria-hidden="true"><use href="#i-refresh" /></svg>
@@ -164,14 +164,14 @@
               <span class="tile"
                 ><svg class="glyph" aria-hidden="true"><use href="#i-manga" /></svg></span
               ><strong>Manga & comics</strong>
-              <span class="description">Transcribe dialogue with Gemini OCR.</span
+              <span class="description">Read speech bubbles with local OCR.</span
               ><span class="metadata"></span> <span class="action"></span>
             </button>
           </article>
         </div>
         <p class="privacy">
           <svg class="glyph" aria-hidden="true"><use href="#i-lock" /></svg> Files are processed locally.
-          AI questions and manga pages use Gemini.
+          Gemini handles AI questions and optional comic transcription.
         </p>
       </section>
       <section id="workspace" hidden>
