@@ -32,6 +32,16 @@ Open <http://127.0.0.1:8000>. Use one worker. The first text upload downloads th
 
 MiniLM (all-MiniLM-L6-v2) runs through Chroma’s CPU ONNX Runtime provider. No PyTorch, CUDA, NVIDIA packages or Hugging Face credentials are required. Chroma verifies the initial model archive and caches it under `~/.cache/chroma/onnx_models/`.
 
+## Indexing speed
+
+On Linux CPUs with AVX-VNNI or AVX-512 VNNI, DocMind automatically uses INT8 for larger passage batches. The first such upload converts the existing MiniLM model locally and saves a roughly 56 MiB copy under `~/.cache/docmind/`. This cache contains model weights only. Questions and batches of fewer than eight passages use full precision. Other CPUs default to full precision. Every mode groups similar token lengths to reduce padding. If conversion or INT8 execution fails, DocMind logs a warning and continues in full precision.
+
+Quantization can change the order of closely matched results. To use full precision for future indexing, set `FAST_INDEXING=0` in `backend/.env` and restart. Use `FAST_INDEXING=1` to try INT8 on another CPU. Existing indexes remain readable. Re-upload a document to apply changed processing settings.
+
+Uploading the same file with the same name and settings to its current workspace can reuse the active index, including after a restart. Reuse checks the file digest, workspace, stored pages, index identity and vector count. It keeps the chat in the current tab. Password entry, forced OCR and extraction failures bypass reuse. Files indexed by older releases need one fresh upload to gain this shortcut. No separate archive of past PDFs or deleted indexes is kept for reuse.
+
+During indexing the progress bar counts completed passages. Other workspaces remain available for page lookup, search and questions. Each active document can hold one in-memory copy of its page text for quick reads. Larger page files (over 12 MiB) are read on demand. Changing or deleting the backing file invalidates the cached text.
+
 ## Download the sample PDFs
 
 Git stores the three sample PDFs in Git LFS. If a file is only about 130 bytes,
@@ -77,6 +87,7 @@ Shell environment values take precedence over `backend/.env`. A relative `DATA_D
 | HOST, PORT | 127.0.0.1, 8000 |
 | APP_AUTH_TOKEN, ALLOWED_HOSTS, ALLOWED_ORIGINS | unset, loopback hosts always allowed |
 | MAX_UPLOAD_MB, MAX_PDF_PAGES, MAX_DOCUMENT_CHARS | 150, 2000, 5000000 |
+| FAST_INDEXING | Automatic, override with 0 or 1 |
 | OCR_LANGUAGE, OCR_TIMEOUT_SECONDS | eng, 1800 |
 | PDF_TIMEOUT_SECONDS, MAX_MANGA_PAGES, MANGA_TIMEOUT_SECONDS | 120, 60, 900 |
 | MANGA_PAGE_DELAY_SECONDS | 1.5 |
@@ -92,8 +103,8 @@ Requests use same-origin JSON except multipart uploads. Maximum chat JSON is 2 M
 | GET /api/health | Readiness after startup and whether Gemini is configured |
 | GET /api/settings | Safe capabilities and upload limits |
 | GET /api/documents | Current IDs, display names, sizes, page counts and warnings |
-| POST /api/upload | Multipart file, book_type, optional expected current ID or empty, password and force_ocr (Textbook/Novel) |
-| GET /api/progress/{mode} | Current parsing, dialogue or indexing stage |
+| POST /api/upload | Multipart file, book_type, optional expected current ID or empty, password and force_ocr (Textbook/Novel). Returns reused when the active index is retained |
+| GET /api/progress/{mode} | Current stage plus done and total counts when available |
 | POST /api/chat | message, book_type, document_id and optional history. History requires the ID |
 | GET /api/documents/{mode}/{id}/pages/{n} | Extracted page or null for an unprocessed page |
 | POST /api/documents/{mode}/{id}/search | Literal term of 1–120 characters |

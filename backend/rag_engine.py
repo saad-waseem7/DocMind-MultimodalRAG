@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import base64
-import logging
+import hashlib
+import json
 import re
 import threading
 import time
@@ -11,15 +12,15 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Protocol
 
-from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 import pdf_extract
 from config import Settings
 from errors import AppError
 from llm import LLMClient, LLMError
+from local_embeddings import Embeddings
+from local_embeddings import LazyEmbeddings as LazyEmbeddings
 from locate import Location, fenced, parse_location
 from prompts import NOT_FOUND, Prompt
 from retrieval import select_chunks, validate_citations
@@ -32,8 +33,6 @@ from store import (
     DocumentStore,
 )
 from summarize import Batch, plan_batches
-
-log = logging.getLogger("docmind.rag")
 
 NO_TEXT = "NO_TEXT_FOUND"
 _NOTHING = "NOTHING_RELEVANT"
@@ -51,47 +50,36 @@ _GLOBAL = re.compile(
 )
 
 
-class Embeddings(Protocol):
-    def embed_documents(self, texts: list[str]) -> list[list[float]]: ...
-
-    def embed_query(self, text: str) -> list[float]: ...
-
-
-class LazyEmbeddings:
-    """Loads the local model on first use, so importing and starting stay cheap."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._model: ONNXMiniLM_L6_V2 | None = None
-
-    def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        # Serialize batches across modes. Chroma downloads and verifies the MiniLM
-        # archive on first use. Never fall back to a different vector space.
-        with self._lock:
-            try:
-                if self._model is None:
-                    self._model = ONNXMiniLM_L6_V2(
-                        preferred_providers=["CPUExecutionProvider"]
-                    )
-                vectors = self._model([t.replace("\n", " ") for t in texts])
-                return [vector.tolist() for vector in vectors]
-            except Exception as exc:
-                log.error("embedding failed: %s", type(exc).__name__)
-                raise AppError(
-                    503,
-                    "The local embedding model is unavailable. Check the first-run "
-                    "download and free disk space, then retry.",
-                ) from exc
-
-    def embed_query(self, text: str) -> list[float]:
-        return self.embed_documents([text])[0]
-
-
 @dataclass(frozen=True, slots=True)
 class IngestResult:
     info: DocumentInfo
     message: str
     warnings: list[str]
+    reused: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Progress:
+    stage: str = ""
+    done: int = 0
+    total: int = 0
+
+
+def _reuse_key(settings: Settings, mode: BookType, digest: str) -> str:
+    """Bump the format when changing extraction, chunk boundaries or vector space."""
+    options = (
+        "minilm-v1",
+        mode,
+        digest,
+        settings.max_document_chars,
+        settings.max_pdf_pages,
+        settings.fast_indexing,
+        settings.ocr_language if settings.tessdata else None,
+        (settings.gemini_model, settings.max_manga_pages, settings.manga_max_image_px)
+        if mode == "manga"
+        else None,
+    )
+    return hashlib.sha256(json.dumps(options).encode()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,7 +132,7 @@ class RagService:
         self.embeddings = embeddings
         self._sleep = sleep
         self._clock = clock
-        self.progress = dict.fromkeys(BOOK_TYPES, "")
+        self.progress = dict.fromkeys(BOOK_TYPES, Progress())
         self._ingest_locks = {mode: threading.Lock() for mode in BOOK_TYPES}
 
     # ----- ingestion ---------------------------------------------------------
@@ -155,6 +143,7 @@ class RagService:
         filename: str,
         expected: str | None = None,
         *,
+        digest: str,
         password: str = "",
         force_ocr: bool = False,
     ) -> IngestResult:
@@ -163,21 +152,35 @@ class RagService:
             raise AppError(409, "Another upload for this mode is still processing.")
         try:
             warnings: list[str] = []
-            self.store.check_upload(mode, expected)
-            self.progress[mode] = "Reading PDF…"
+            # A password must always go through PDF authentication. Forced OCR
+            # is an explicit retry, even if the previous upload used it too.
+            key = "" if password or force_ocr else _reuse_key(self.settings, mode, digest)
+            existing = self.store.check_upload(mode, expected, filename, key)
+            if existing:
+                return IngestResult(
+                    existing,
+                    f"{filename} is already indexed.",
+                    list(existing.warnings),
+                    reused=True,
+                )
+            self.progress[mode] = Progress("Reading PDF…")
 
             def indexing(done: int, total: int) -> None:
-                self.progress[mode] = f"Indexing passages · {done:,} of {total:,} complete"
+                self.progress[mode] = Progress(
+                    f"Indexing passages · {done:,} of {total:,} complete", done, total
+                )
 
             def reading(done: int, total: int) -> None:
-                self.progress[mode] = (
-                    f"Reading PDF with local OCR · {done:,} of {total:,} pages"
+                self.progress[mode] = Progress(
+                    f"Reading PDF with local OCR · {done:,} of {total:,} pages", done, total
                 )
 
             if mode == "manga":
                 if force_ocr:
                     raise AppError(422, "Choose Textbook or Novel for local OCR.")
                 page_count, pages = self._ocr(path, warnings, password)
+                if warnings:
+                    key = ""
                 extraction = "dialogue"
             else:
                 result = pdf_extract.read_pdf(
@@ -190,6 +193,8 @@ class RagService:
                 pages = result.pages
                 page_count = len(pages)
                 warnings.extend(result.warnings)
+                if result.warnings:
+                    key = ""
                 extraction = "text+ocr" if result.ocr_pages else "text"
                 empty = sum(not text.strip() for text in pages.values())
                 if empty == page_count:
@@ -218,9 +223,10 @@ class RagService:
                 byte_count=path.stat().st_size,
                 warnings=warnings,
                 extraction=extraction,
+                reuse_key=key,
             )
         finally:
-            self.progress[mode] = ""
+            self.progress[mode] = Progress()
             lock.release()
         message = f"{filename} is ready."
         return IngestResult(info, " ".join([message, *warnings]), warnings)
@@ -246,7 +252,9 @@ class RagService:
             f"guess illegible words. If there is no legible text, reply exactly {NO_TEXT}."
         )
         for number in range(1, limit + 1):
-            self.progress["manga"] = f"Reading dialogue · page {number} of {limit}"
+            self.progress["manga"] = Progress(
+                f"Reading dialogue · page {number} of {limit}", number - 1, limit
+            )
             if self._clock() > deadline:
                 raise AppError(504, "Manga processing exceeded the time limit.")
             if number > 1:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import mimetypes
 import tempfile
@@ -23,7 +24,8 @@ from starlette.exceptions import HTTPException
 from config import BACKEND_DIR, Settings
 from errors import AppError
 from llm import ChatModel, LLMClient, build_model
-from rag_engine import Embeddings, LazyEmbeddings, RagService
+from local_embeddings import Embeddings, LazyEmbeddings
+from rag_engine import RagService
 from retrieval import matches
 from security import SecurityMiddleware
 from store import BookType, DocumentStore
@@ -82,7 +84,7 @@ def display_name(raw: str | None) -> str:
     return name if len(name) <= 120 else name[:116] + ".pdf"
 
 
-def save_upload(source: BinaryIO, directory: Path, limit: int) -> Path:
+def save_upload(source: BinaryIO, directory: Path, limit: int) -> tuple[Path, str]:
     """Stream to a server-named file, enforcing the size and the PDF signature."""
     with tempfile.NamedTemporaryFile(dir=directory, suffix=".pdf", delete=False) as target:
         path = Path(target.name)
@@ -100,18 +102,20 @@ def save_upload(source: BinaryIO, directory: Path, limit: int) -> Path:
                     415,
                     "This file has no PDF header. Check the download or export it as PDF.",
                 )
+            digest = hashlib.sha256()
             size = 0
             while chunk:
                 size += len(chunk)
                 if size > limit:
                     raise AppError(413, "The file is too large.")
+                digest.update(chunk)
                 target.write(chunk)
                 chunk = source.read(_CHUNK)
         except BaseException:
             target.close()
             path.unlink(missing_ok=True)
             raise
-    return path
+    return path, digest.hexdigest()
 
 
 def create_app(
@@ -124,7 +128,9 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         store = DocumentStore(settings.data_dir)
         llm = LLMClient(model or build_model(settings), settings)
-        app.state.service = RagService(settings, store, llm, embeddings or LazyEmbeddings())
+        app.state.service = RagService(
+            settings, store, llm, embeddings or LazyEmbeddings(settings.fast_indexing)
+        )
         if not llm.available:
             logging.getLogger("docmind").warning("GEMINI_API_KEY is not set")
         try:
@@ -183,8 +189,8 @@ def create_app(
         }
 
     @app.get("/api/progress/{mode}")
-    async def progress(request: Request, mode: BookType) -> dict[str, str]:
-        return {"stage": service(request).progress[mode]}
+    async def progress(request: Request, mode: BookType) -> dict[str, object]:
+        return asdict(service(request).progress[mode])
 
     @app.get("/api/settings")
     def capabilities(request: Request) -> dict[str, object]:
@@ -237,15 +243,22 @@ def create_app(
     ) -> dict[str, object]:
         rag = service(request)
         name = display_name(file.filename)
-        path = save_upload(file.file, rag.store.temp_dir, settings.max_upload_bytes)
+        path, digest = save_upload(file.file, rag.store.temp_dir, settings.max_upload_bytes)
         try:
             result = rag.ingest(
-                book_type, path, name, expected, password=password, force_ocr=force_ocr
+                book_type,
+                path,
+                name,
+                expected,
+                password=password,
+                force_ocr=force_ocr,
+                digest=digest,
             )
         finally:
             path.unlink(missing_ok=True)
         return {
             "document": asdict(result.info),
+            "reused": result.reused,
             "message": result.message,
             "warnings": result.warnings,
             "document_id": result.info.document_id,

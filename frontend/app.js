@@ -277,7 +277,7 @@ function metadata(doc) {
 function renderControls() {
   const state = modes[currentMode];
   $('upload-status').classList.toggle('hidden', !state.uploading);
-  $('upload-status').querySelector('span').textContent = state.progress || '';
+  renderProgress(state);
   $('upload-success').classList.toggle('hidden', state.uploading || !state.successMsg);
   $('success-text').textContent = state.successMsg;
   sendBtn.disabled = state.pending || state.uploading;
@@ -320,6 +320,17 @@ function renderControls() {
     $('hint').textContent = settings.llm_configured
       ? 'Check AI answers against the source pages.'
       : 'Gemini is off. Try “page 1” or “page 2 line 3”.';
+  }
+}
+function renderProgress(state) {
+  const status = $('upload-status');
+  const bar = status.querySelector('progress');
+  status.querySelector('span').textContent = state.progress || '';
+  if (state.total > 0) {
+    bar.max = state.total;
+    bar.value = state.done;
+  } else {
+    bar.removeAttribute('value');
   }
 }
 function closeReader() {
@@ -621,7 +632,7 @@ function prepare(file, mode) {
         ? 'Local OCR (' + settings.ocr_language + ') reads scans. For garbled text, try OCR on every page.'
         : 'Selectable text only. Enable local OCR for scans.';
     warning.textContent =
-      info + (state.doc ? ' This replaces ' + state.doc.filename + ' and clears its chat.' : '');
+      info + (state.doc ? ' A new index replaces ' + state.doc.filename + ' and clears its chat.' : '');
     submit.textContent = state.doc ? 'Replace PDF' : 'Upload PDF';
     submit.disabled = state.uploading || (manga && !settings.llm_configured);
   };
@@ -659,27 +670,35 @@ async function uploadFile(file, mode, password, forceOCR) {
   if (forceOCR) form.append('force_ocr', 'true');
   form.append('expected', state.doc?.document_id || 'empty');
   state.uploading = true;
+  state.total = 0;
   state.progress = 'Uploading ' + file.name + '…';
+  let active = true;
+  let timer;
   const poll = async () => {
     try {
-      const { stage } = await api('/api/progress/' + mode, {}, false);
-      if (stage && state.uploading) {
+      const { stage, done, total } = await api('/api/progress/' + mode, {}, false);
+      if (stage && active) {
         state.progress = stage;
-        renderControls();
+        state.done = done;
+        state.total = total;
+        if (mode === currentMode) renderProgress(state);
       }
     } catch {
       /* Upload result is authoritative. */
     }
+    if (active) timer = setTimeout(poll, 1000);
   };
-  const timer = setInterval(poll, 1800);
+  timer = setTimeout(poll, 350);
   renderControls();
   try {
     const data = await api('/api/upload', { method: 'POST', body: form });
     const hadContext = state.history.length > 0 || state.pending;
     revision++;
-    reset(mode, data.document);
+    const reused = data.reused && state.doc?.document_id === data.document.document_id;
+    if (reused) state.doc = data.document;
+    else reset(mode, data.document);
     state.successMsg = data.message;
-    if (hadContext) addMessage(mode, 'Earlier context was cleared. This is a new document.');
+    if (hadContext && !reused) addMessage(mode, 'Earlier context was cleared. This is a new document.');
     if (mode === currentMode) setMode(mode);
     setTimeout(() => {
       if (state.doc === data.document) {
@@ -691,7 +710,8 @@ async function uploadFile(file, mode, password, forceOCR) {
     if (error.status === 409) await loadDocuments();
     notice('Upload failed (' + mode + '). ' + describeError(error));
   } finally {
-    clearInterval(timer);
+    active = false;
+    clearTimeout(timer);
     state.uploading = false;
     renderControls();
   }

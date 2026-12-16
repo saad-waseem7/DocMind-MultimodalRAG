@@ -61,7 +61,7 @@ async function load(handler = () => reply({})) {
     calls.push({ path, options });
     const response = await handler(path, options, calls.length);
     if (path === '/api/upload' && response.ok)
-      return reply({ ...(await response.json()), document: doc('d') });
+      return reply({ document: doc('d'), ...(await response.json()) });
     return response;
   };
   scripts.forEach((source) => window.eval(source));
@@ -374,4 +374,51 @@ test('password and OCR choices are limited to the selected upload', async () => 
   cancelled.value = 'cancelled';
   app.$('#panel').close();
   assert.equal(cancelled.value, '');
+});
+
+test('uploading the same active document keeps its history and draft', async () => {
+  const app = await load((path) =>
+    path === '/api/upload'
+      ? reply({
+          document: { document_id: 'a'.repeat(32), filename: 'a.pdf', page_count: 10 },
+          reused: true,
+          message: 'Already indexed.',
+        })
+      : reply({ answer: 'Saved answer' }),
+  );
+  await app.send('original question');
+  app.$('#chat-input').value = 'still writing';
+  await app.upload();
+  assert.equal(app.$('#chat-input').value, 'still writing');
+  assert.match(app.$('#chat-box').textContent, /Saved answer/);
+  assert.match(app.$('#success-text').textContent, /Already indexed/);
+  await app.send('follow up');
+  assert.equal(app.body(2).history[0].content, 'original question');
+});
+
+test('progress counts update the bar and late responses cannot replace a new upload', async () => {
+  const pending = deferred();
+  const slowPoll = deferred();
+  let polls = 0;
+  const app = await load((path) => {
+    if (path === '/api/upload') return pending.promise;
+    if (path === '/api/progress/coding') {
+      return ++polls === 1 ? reply({ stage: 'Indexing', done: 64, total: 100 }) : slowPoll.promise;
+    }
+    throw new Error(path);
+  });
+  const timers = [];
+  app.window.setTimeout = (fn) => timers.push(fn);
+  await app.upload();
+  await timers.shift()();
+  const bar = app.$('#upload-status progress');
+  assert.equal(bar.max, 100);
+  assert.equal(bar.value, 64);
+  const late = timers.shift()();
+  pending.resolve(reply({ message: 'Ready' }));
+  await tick();
+  slowPoll.resolve(reply({ stage: 'Outdated progress', done: 99, total: 100 }));
+  await late;
+  assert.ok(app.$('#upload-status').classList.contains('hidden'));
+  assert.doesNotMatch(app.$('#upload-status').textContent, /Outdated/);
 });

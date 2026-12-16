@@ -14,6 +14,8 @@ chromadb==1.5.9
 # Chroma's MiniLM embedder calls Tokenizer.enable_truncation, removed in 1.0.
 tokenizers==0.23.3
 onnxruntime==1.32.0
+# Generate the CPU-only INT8 graph locally from the same verified MiniLM weights.
+onnx==1.23.2
 PyMuPDF==2.2
 
 # Transitive pin retained to avoid known advisories.

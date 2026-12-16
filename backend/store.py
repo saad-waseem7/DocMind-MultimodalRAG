@@ -33,7 +33,7 @@ BOOK_TYPES: tuple[BookType, ...] = get_args(BookType)
 Embedder = Callable[[list[str]], list[list[float]]]
 
 _PREFIX = "doc_"
-_BATCH = 128
+_BATCH = 64
 _CORRUPT = "Stored data for this mode is damaged. Upload the document again."
 log = logging.getLogger("docmind.store")
 
@@ -144,6 +144,7 @@ class DocumentStore:
         self._lock = threading.Lock()
         self._leases: dict[str, int] = {}
         self._retired: set[str] = set()
+        self._pages: dict[str, tuple[tuple[int, ...], dict[int, str]]] = {}
         self._client: Any = chromadb.PersistentClient(
             path=str(self._chroma),
             settings=ChromaSettings(anonymized_telemetry=False),
@@ -194,13 +195,34 @@ class DocumentStore:
                 result[mode] = None
         return result
 
-    def check_upload(self, mode: BookType, expected: str | None) -> None:
+    def check_upload(
+        self, mode: BookType, expected: str | None, filename: str, reuse_key: str
+    ) -> DocumentInfo | None:
+        """Check the version even on a cache hit. Damaged indexes can be repaired."""
         with self._lock:
             try:
                 info = self._read_info(mode)
             except AppError:
                 info = None  # A new upload can repair a damaged manifest.
             _check_version(info, expected)
+        if not reuse_key or not info or info.filename != filename or info.mode != mode:
+            return None
+        try:
+            with self.lease(mode, info.document_id) as document:
+                if document:
+                    collection = document._collection
+                    metadata = collection.metadata
+                    if (
+                        metadata.get("reuse_key") == reuse_key
+                        and metadata.get("chunk_count") == collection.count()
+                    ):
+                        return info
+        except AppError as exc:
+            if exc.status_code != 503:
+                raise
+        except Exception as exc:
+            log.warning("index validation failed: %s", type(exc).__name__)
+        return None
 
     def replace(
         self,
@@ -215,6 +237,7 @@ class DocumentStore:
         byte_count: int = 0,
         warnings: Sequence[str] = (),
         extraction: str = "text",
+        reuse_key: str = "",
         progress: Callable[[int, int], None] | None = None,
     ) -> DocumentInfo:
         """Build the new document fully, then switch. Failures leave the old one."""
@@ -240,6 +263,8 @@ class DocumentStore:
                     "hnsw:space": "cosine",
                     "mode": mode,
                     "document_id": info.document_id,
+                    "reuse_key": reuse_key,
+                    "chunk_count": len(chunks),
                 },
             )
             for start in range(0, len(chunks), _BATCH):
@@ -279,6 +304,27 @@ class DocumentStore:
             self._retired.add(expected)
             self._delete_if_unused(expected)
 
+    def _read_pages(self, info: DocumentInfo, mode: BookType) -> dict[int, str]:
+        """Share immutable page strings only while the backing file is unchanged."""
+        path = self._docs / f"{info.document_id}.json"
+        stat = path.stat()
+        stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        with self._lock:
+            cached = self._pages.get(info.document_id)
+            if cached and cached[0] == stamp and info.mode == mode:
+                return cached[1].copy()
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if info.mode:
+            if raw["document_id"] != info.document_id or raw["mode"] != mode:
+                raise ValueError("page file mismatch")
+            raw = raw["pages"]
+        pages = {int(number): str(text) for number, text in raw.items()}
+        if info.mode and stat.st_size <= 12 * 1024 * 1024:
+            with self._lock:
+                if info.document_id not in self._retired:
+                    self._pages[info.document_id] = (stamp, pages.copy())
+        return pages
+
     @contextmanager
     def lease(
         self, mode: BookType, expected: str | None = None
@@ -293,15 +339,7 @@ class DocumentStore:
             return
         try:
             try:
-                path = self._docs / f"{info.document_id}.json"
-                raw = json.loads(path.read_text(encoding="utf-8"))
-                # Older page files are bare maps. New files and collections must
-                # agree with the active manifest before exposing any content.
-                if info.mode:
-                    if raw["document_id"] != info.document_id or raw["mode"] != mode:
-                        raise ValueError("page file mismatch")
-                    raw = raw["pages"]
-                pages = {int(number): str(text) for number, text in raw.items()}
+                pages = self._read_pages(info, mode)
                 collection = self._client.get_collection(
                     _PREFIX + info.document_id, embedding_function=None
                 )
@@ -323,6 +361,8 @@ class DocumentStore:
                     self._delete_if_unused(info.document_id)
 
     def _delete_if_unused(self, document_id: str) -> None:
+        if document_id in self._retired:
+            self._pages.pop(document_id, None)
         if document_id in self._retired and document_id not in self._leases:
             self._retired.discard(document_id)
             self._delete(document_id)
