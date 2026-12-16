@@ -63,17 +63,19 @@ class ActiveDocument:
     info: DocumentInfo
     pages: dict[int, str]
     _collection: Any
+    _index_lock: threading.Lock
 
     def search(self, embedding: list[float], k: int) -> list[Chunk]:
         try:
-            count = self._collection.count()
-            if count == 0:
-                raise AppError(503, _CORRUPT)
-            result = self._collection.query(
-                query_embeddings=[embedding],
-                n_results=min(k, count),
-                include=["documents", "metadatas"],
-            )
+            with self._index_lock:
+                count = self._collection.count()
+                if count == 0:
+                    raise AppError(503, _CORRUPT)
+                result = self._collection.query(
+                    query_embeddings=[embedding],
+                    n_results=min(k, count),
+                    include=["documents", "metadatas"],
+                )
             return [
                 Chunk(page=int(meta["page"]), text=text)
                 for text, meta in zip(
@@ -142,6 +144,9 @@ class DocumentStore:
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._process_lock = _lock_file(data_dir / ".lock")
         self._lock = threading.Lock()
+        # Overlapping native Chroma queries and collection changes can fail
+        # on Windows. Serialize database calls only, never embedding or OCR.
+        self._index_lock = threading.Lock()
         self._leases: dict[str, int] = {}
         self._retired: set[str] = set()
         self._pages: dict[str, tuple[tuple[int, ...], dict[int, str]]] = {}
@@ -208,7 +213,7 @@ class DocumentStore:
         if not reuse_key or not info or info.filename != filename or info.mode != mode:
             return None
         try:
-            with self.lease(mode, info.document_id) as document:
+            with self.lease(mode, info.document_id) as document, self._index_lock:
                 if document:
                     collection = document._collection
                     metadata = collection.metadata
@@ -256,28 +261,31 @@ class DocumentStore:
             mode,
         )
         try:
-            collection = self._client.create_collection(
-                name=_PREFIX + info.document_id,
-                embedding_function=None,
-                metadata={
-                    "hnsw:space": "cosine",
-                    "mode": mode,
-                    "document_id": info.document_id,
-                    "reuse_key": reuse_key,
-                    "chunk_count": len(chunks),
-                },
-            )
+            with self._index_lock:
+                collection = self._client.create_collection(
+                    name=_PREFIX + info.document_id,
+                    embedding_function=None,
+                    metadata={
+                        "hnsw:space": "cosine",
+                        "mode": mode,
+                        "document_id": info.document_id,
+                        "reuse_key": reuse_key,
+                        "chunk_count": len(chunks),
+                    },
+                )
             for start in range(0, len(chunks), _BATCH):
                 batch = chunks[start : start + _BATCH]
                 if progress:
                     progress(start, len(chunks))
                 texts = [c.text for c in batch]
-                collection.add(
-                    ids=[str(start + i) for i in range(len(batch))],
-                    documents=texts,
-                    embeddings=embed(texts),
-                    metadatas=[{"page": c.page} for c in batch],
-                )
+                vectors = embed(texts)
+                with self._index_lock:
+                    collection.add(
+                        ids=[str(start + i) for i in range(len(batch))],
+                        documents=texts,
+                        embeddings=vectors,
+                        metadatas=[{"page": c.page} for c in batch],
+                    )
             _write_json(
                 self._docs / f"{info.document_id}.json",
                 {"document_id": info.document_id, "mode": mode, "pages": pages},
@@ -340,9 +348,10 @@ class DocumentStore:
         try:
             try:
                 pages = self._read_pages(info, mode)
-                collection = self._client.get_collection(
-                    _PREFIX + info.document_id, embedding_function=None
-                )
+                with self._index_lock:
+                    collection = self._client.get_collection(
+                        _PREFIX + info.document_id, embedding_function=None
+                    )
                 if info.mode and (
                     collection.metadata.get("mode") != mode
                     or collection.metadata.get("document_id") != info.document_id
@@ -352,7 +361,7 @@ class DocumentStore:
             except Exception as exc:
                 log.error("document for mode %s is damaged: %s", mode, type(exc).__name__)
                 raise AppError(503, _CORRUPT) from exc
-            yield ActiveDocument(info, pages, collection)
+            yield ActiveDocument(info, pages, collection, self._index_lock)
         finally:
             with self._lock:
                 self._leases[info.document_id] -= 1
@@ -369,11 +378,12 @@ class DocumentStore:
 
     def _delete(self, document_id: str) -> None:
         # Best effort: anything left behind is removed at the next start.
-        with suppress(Exception):
-            self._client.delete_collection(_PREFIX + document_id)
-        with suppress(OSError):
-            (self._docs / f"{document_id}.json").unlink(missing_ok=True)
-        self._sweep_index_directories()
+        with self._index_lock:
+            with suppress(Exception):
+                self._client.delete_collection(_PREFIX + document_id)
+            with suppress(OSError):
+                (self._docs / f"{document_id}.json").unlink(missing_ok=True)
+            self._sweep_index_directories()
 
     def _sweep_index_directories(self) -> None:
         """Chroma 1.5 leaves a deleted collection's vector index on disk.
