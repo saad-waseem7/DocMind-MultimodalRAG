@@ -455,3 +455,89 @@ test('comic uploads default to local even when Gemini is available', async () =>
     app.window.close();
   }
 });
+
+test('Library closes the reader, reloads metadata and preserves an unchanged workspace', async () => {
+  const app = await load(() => reply({ answer: 'Retained answer' }));
+  await app.send('A question');
+  app.$('#chat-input').value = 'Unsent draft';
+  app.$('#inspect').click();
+  const fetch = app.window.fetch;
+  const requests = [];
+  app.window.fetch = async (url, options) => {
+    const path = new URL(url).pathname;
+    requests.push(path);
+    if (path === '/api/documents')
+      return reply({ coding: { filename: 'Updated.pdf', document_id: 'a'.repeat(32), page_count: 18 } });
+    return fetch(url, options);
+  };
+  app.$('#home').click();
+  assert.equal(app.$('#reader').hidden, true);
+  assert.equal(app.$('#workspace').hidden, true);
+  assert.equal(app.$('#library').hidden, false);
+  assert.equal(app.window.document.activeElement, app.$('#library-title'));
+  await tick();
+  assert.deepEqual(requests, ['/api/documents', '/api/settings']);
+  assert.match(app.$('#library-status').textContent, /Library refreshed.*1 of 3/);
+  assert.equal(app.$('[data-mode="coding"] .description').textContent, 'Updated.pdf');
+  assert.match(app.$('[data-mode="coding"] .metadata').textContent, /18 pages/);
+  app.switchTo('coding');
+  assert.equal(app.$('#chat-input').value, 'Unsent draft');
+  assert.match(app.$('#chat-box').textContent, /Retained answer/);
+  app.window.close();
+});
+
+test('Refresh reports loading, failure and recovery, including the Settings action', async () => {
+  const app = await load();
+  app.$('#home').click();
+  await tick();
+  const fetch = app.window.fetch;
+  const pending = deferred();
+  let calls = 0;
+  app.window.fetch = () => {
+    calls++;
+    return pending.promise;
+  };
+  const refresh = app.$('#refresh');
+  refresh.click();
+  assert.match(app.$('#library-status').textContent, /Refreshing/);
+  assert.equal(refresh.getAttribute('aria-busy'), 'true');
+  refresh.click();
+  assert.equal(calls, 1);
+  pending.resolve(reply({ error: 'Server busy' }, 503));
+  await tick();
+  assert.match(app.$('#notice').textContent, /Server busy/);
+  assert.equal(refresh.disabled, false);
+  assert.equal(refresh.getAttribute('aria-busy'), 'false');
+  assert.doesNotMatch(app.$('#library-status').textContent, /refreshed/);
+  app.window.fetch = fetch;
+  refresh.click();
+  await tick();
+  assert.match(app.$('#library-status').textContent, /Library refreshed/);
+  assert.equal(app.$('#notice').hidden, true);
+  app.switchTo('manga');
+  app.$('#settings').click();
+  app.$('#options button:last-of-type').click();
+  await tick();
+  assert.equal(app.$('#panel').open, false);
+  assert.equal(app.$('#library').hidden, false);
+  assert.match(app.$('#library-status').textContent, /Library refreshed/);
+  app.window.close();
+});
+
+test('finishing a background upload respects Library navigation and ignores stale lists', async () => {
+  const upload = deferred();
+  const app = await load(() => upload.promise);
+  await app.upload();
+  const stale = deferred();
+  app.window.fetch = () => stale.promise;
+  app.$('#home').click();
+  upload.resolve(reply({ message: 'Ready' }));
+  await tick();
+  stale.resolve(reply({}));
+  await tick();
+  assert.equal(app.$('#library').hidden, false);
+  assert.equal(app.$('#workspace').hidden, true);
+  assert.equal(app.$('#refresh').disabled, false);
+  assert.equal(app.$('[data-mode="coding"] .description').textContent, 'd.pdf');
+  app.window.close();
+});

@@ -33,6 +33,9 @@ let currentMode = 'coding';
 let settings = {};
 let requestedMode = null;
 let revision = 0;
+let viewVersion = 0;
+let libraryTimer;
+const libraryIntro = $('library-status').textContent;
 let memoryToken = '';
 let readerRequest = 0;
 let searchRequest = 0;
@@ -342,6 +345,7 @@ function closeReader() {
   $('term').value = '';
 }
 function setMode(mode) {
+  viewVersion++;
   const old = modes[currentMode];
   old.draft = chatInput.value;
   currentMode = mode;
@@ -374,14 +378,33 @@ function reset(mode, doc) {
     }
   }
 }
-async function loadDocuments() {
+function libraryStatus(state = '') {
+  clearTimeout(libraryTimer);
+  const status = $('library-status');
+  const loading = state === 'loading';
+  $('refresh').disabled = loading;
+  $('refresh').setAttribute('aria-busy', String(loading));
+  status.dataset.state = state;
+  if (loading) status.textContent = 'Refreshing library…';
+  else if (state === 'ready') {
+    status.textContent = 'Library refreshed. ' + $('count').textContent + '.';
+    libraryTimer = setTimeout(() => libraryStatus(), 4000);
+  } else status.textContent = libraryIntro;
+}
+function invalidateLibrary() {
+  revision++;
+  libraryStatus();
+}
+async function loadDocuments(showResult = false) {
   const ticket = ++revision;
+  libraryStatus('loading');
   try {
     const docs = await api('/api/documents');
     if (ticket !== revision) return;
     for (const mode of Object.keys(names)) {
       const info = docs[mode] || null;
       if (modes[mode].doc?.document_id !== info?.document_id) reset(mode, info);
+      else modes[mode].doc = info;
     }
     renderControls();
     const capabilities = await api('/api/settings');
@@ -396,21 +419,30 @@ async function loadDocuments() {
       settings.max_pdf_pages.toLocaleString() +
       ' pages';
     renderControls();
+    libraryStatus(showResult ? 'ready' : '');
   } catch (error) {
     if (ticket !== revision) return;
+    libraryStatus();
     $('health').textContent = 'Disconnected';
     $('health').className = '';
     notice(describeError(error));
   }
 }
 function home() {
+  viewVersion++;
   $('workspace').hidden = true;
   $('library').hidden = false;
   closeReader();
   notice();
-  loadDocuments();
+  $('library-title').focus({ preventScroll: true });
+  document.body.scrollIntoView?.();
+  loadDocuments(true);
 }
-$('home').onclick = $('brand').onclick = $('refresh').onclick = home;
+$('home').onclick = $('brand').onclick = home;
+$('refresh').onclick = () => {
+  notice();
+  loadDocuments(true);
+};
 
 function messageShell(isUser) {
   const message = element('div', 'message ' + (isUser ? 'user-msg' : 'system-msg'));
@@ -671,7 +703,8 @@ dropZone.ondrop = (e) => {
 async function uploadFile(file, mode, password, forceOCR, comicEngine) {
   const state = modes[mode];
   if (state.uploading) return;
-  revision++;
+  const uploadView = viewVersion;
+  invalidateLibrary();
   const form = new FormData();
   form.append('file', file);
   form.append('book_type', mode);
@@ -703,15 +736,15 @@ async function uploadFile(file, mode, password, forceOCR, comicEngine) {
   try {
     const data = await api('/api/upload', { method: 'POST', body: form });
     const hadContext = state.history.length > 0 || state.pending;
-    revision++;
+    invalidateLibrary();
     const reused = data.reused && state.doc?.document_id === data.document.document_id;
     if (reused) state.doc = data.document;
     else reset(mode, data.document);
     state.successMsg = data.message;
     if (hadContext && !reused) addMessage(mode, 'Earlier context was cleared. This is a new document.');
-    if (mode === currentMode) setMode(mode);
+    if (viewVersion === uploadView) setMode(mode);
     setTimeout(() => {
-      if (state.doc === data.document) {
+      if (state.doc?.document_id === data.document.document_id) {
         state.successMsg = '';
         renderControls();
       }
